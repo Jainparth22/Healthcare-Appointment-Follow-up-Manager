@@ -19,7 +19,7 @@ import logging
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, delete, insert, select, update
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.orm import Session
 
 from ..config import settings
@@ -255,6 +255,14 @@ def hold_slot(db: Session, patient_id: int, slot_id: int) -> Appointment:
         raise Conflict("Slot is not available")
     if slot.start_time <= utcnow():
         raise Conflict("Slot is in the past")
+    # A limit against hoarding. Not exact under simultaneous requests.
+    holding = db.scalar(
+        select(func.count(Slot.id)).where(
+            Slot.held_by == patient_id, Slot.status == SLOT_HELD, Slot.hold_expires_at > utcnow()
+        )
+    )
+    if holding >= settings.MAX_ACTIVE_HOLDS:
+        raise Conflict("You are already holding the maximum number of slots; confirm or cancel one")
 
     with slot_lock(slot_id) as got_lock:
         if not got_lock:
@@ -325,17 +333,19 @@ def confirm_appointment(db: Session, patient_id: int, appointment_id: int) -> Ap
         update(Slot)
         .where(
             Slot.id == appt.slot_id,
+            Slot.appointment_id == appt.id,
             Slot.status == SLOT_HELD,
             Slot.held_by == patient_id,
             Slot.hold_expires_at > now,
         )
         .values(status=SLOT_BOOKED, hold_expires_at=None, version=Slot.version + 1)
     )
-    if res.rowcount != 1:
+    if res.rowcount != 1 or not _move_appointment(
+        db, appt.id, expect_status=APPT_HOLDING, expect_slot=appt.slot_id, status=APPT_CONFIRMED
+    ):
         db.rollback()
         raise Conflict("Your hold expired — please pick a slot again")
 
-    appt.status = APPT_CONFIRMED
     db.commit()
     db.refresh(appt)
     bump_doctor_version(appt.doctor_id)
@@ -348,13 +358,22 @@ def cancel_appointment(db: Session, appointment_id: int, *, by_user_id: int, is_
         raise NotFound("Appointment not found")
     if not is_admin and appt.patient_id != by_user_id:
         raise Forbidden("Not your appointment")
-    if appt.status in (APPT_CANCELLED, APPT_EXPIRED, APPT_COMPLETED):
-        return appt
+    if appt.status == APPT_CANCELLED:
+        return appt  # idempotent
+    if appt.status in (APPT_EXPIRED, APPT_COMPLETED):
+        raise Conflict("This appointment can no longer be cancelled")
 
-    slot_id = appt.slot_id
-    _free_slot(db, slot_id)
-    appt.status = APPT_CANCELLED
-    appt.slot_id = None  # detach so the slot can be recycled
+    status, slot_id = appt.status, appt.slot_id
+    # Succeeds only if the appointment is still as we read it, so a stale
+    # request cannot release a slot that now belongs to someone else.
+    if not _move_appointment(db, appt.id, expect_status=status, expect_slot=slot_id,
+                             status=APPT_CANCELLED, slot_id=None):
+        db.rollback()
+        db.refresh(appt)
+        if appt.status == APPT_CANCELLED:
+            return appt
+        raise Conflict("This appointment just changed; reload and try again")
+    _free_slot(db, slot_id, appt.id)
     db.commit()
     db.refresh(appt)
     bump_doctor_version(appt.doctor_id)
@@ -374,8 +393,8 @@ def reschedule_appointment(db: Session, patient_id: int, appointment_id: int, ne
     if new_slot.start_time <= utcnow():
         raise Conflict("New slot is in the past")
 
-    target_status = SLOT_BOOKED if appt.status == APPT_CONFIRMED else SLOT_HELD
-    old_slot_id = appt.slot_id
+    status, old_slot_id = appt.status, appt.slot_id
+    target_status = SLOT_BOOKED if status == APPT_CONFIRMED else SLOT_HELD
 
     with slot_lock(new_slot_id) as got_lock:
         if not got_lock:
@@ -396,11 +415,15 @@ def reschedule_appointment(db: Session, patient_id: int, appointment_id: int, ne
             db.rollback()
             raise Conflict("That slot is no longer available")  # old booking untouched
 
-        # Only after the new slot is secured do we release the old one.
-        _free_slot(db, old_slot_id)
-        appt.slot_id = new_slot_id
-        appt.scheduled_start = new_slot.start_time
-        appt.scheduled_end = new_slot.end_time
+        # If another request already moved or cancelled this appointment, give
+        # the new slot back by rolling the whole transaction back.
+        if not _move_appointment(
+            db, appt.id, expect_status=status, expect_slot=old_slot_id, slot_id=new_slot_id,
+            scheduled_start=new_slot.start_time, scheduled_end=new_slot.end_time,
+        ):
+            db.rollback()
+            raise Conflict("This appointment just changed; reload and try again")
+        _free_slot(db, old_slot_id, appt.id)
         db.commit()
         db.refresh(appt)
 
@@ -430,11 +453,9 @@ def expire_stale_holds(db: Session) -> list[int]:
             )
         )
         if res.rowcount == 1 and appt_id:
-            appt = db.get(Appointment, appt_id)
-            if appt and appt.status == APPT_HOLDING:
-                appt.status = APPT_EXPIRED
-                appt.slot_id = None
-                affected.append(appt.id)
+            if _move_appointment(db, appt_id, expect_status=APPT_HOLDING, expect_slot=slot.id,
+                                 status=APPT_EXPIRED, slot_id=None):
+                affected.append(appt_id)
             doctor_ids.add(slot.doctor_id)
     db.commit()
     for did in doctor_ids:
@@ -475,36 +496,7 @@ def apply_leave(db: Session, doctor_id: int, leave_date: dt.date, reason: str | 
 
     start_utc, end_utc = _day_bounds_utc(leave_date)
 
-    # Collect + cancel affected appointments (held/booked that day).
-    affected: list[AffectedAppointment] = []
-    appts = db.scalars(
-        select(Appointment)
-        .join(Slot, Appointment.slot_id == Slot.id)
-        .where(
-            Slot.doctor_id == doctor_id,
-            Slot.start_time >= start_utc,
-            Slot.start_time < end_utc,
-            Appointment.status.in_((APPT_HOLDING, APPT_CONFIRMED)),
-        )
-    ).all()
-    for appt in appts:
-        affected.append(
-            AffectedAppointment(
-                appointment_id=appt.id,
-                patient_id=appt.patient_id,
-                patient_email=appt.patient.email,
-                patient_name=appt.patient.full_name,
-                doctor_name=doctor.user.full_name,
-                doctor_email=getattr(doctor.user, "email", None),
-                start_time=appt.scheduled_start or (appt.slot.start_time if appt.slot else start_utc),
-                event_id_patient=appt.google_event_id_patient,
-                event_id_doctor=appt.google_event_id_doctor,
-            )
-        )
-        appt.status = APPT_CANCELLED
-        appt.slot_id = None
-
-    # Block every free/held/booked slot that day.
+    # Block first: from here on no new hold can start on this day.
     db.execute(
         update(Slot)
         .where(
@@ -520,7 +512,38 @@ def apply_leave(db: Session, doctor_id: int, leave_date: dt.date, reason: str | 
             appointment_id=None,
             version=Slot.version + 1,
         )
+        .execution_options(synchronize_session=False)
     )
+
+    # Then collect and cancel the appointments on that day.
+    affected: list[AffectedAppointment] = []
+    appts = db.scalars(
+        select(Appointment)
+        .where(
+            Appointment.doctor_id == doctor_id,
+            Appointment.scheduled_start >= start_utc,
+            Appointment.scheduled_start < end_utc,
+            Appointment.status.in_((APPT_HOLDING, APPT_CONFIRMED)),
+        )
+        .execution_options(populate_existing=True)
+    ).all()
+    for appt in appts:
+        affected.append(
+            AffectedAppointment(
+                appointment_id=appt.id,
+                patient_id=appt.patient_id,
+                patient_email=appt.patient.email,
+                patient_name=appt.patient.full_name,
+                doctor_name=doctor.user.full_name,
+                doctor_email=getattr(doctor.user, "email", None),
+                start_time=appt.scheduled_start or start_utc,
+                event_id_patient=appt.google_event_id_patient,
+                event_id_doctor=appt.google_event_id_doctor,
+            )
+        )
+        appt.status = APPT_CANCELLED
+        appt.slot_id = None
+
     db.commit()
     bump_doctor_version(doctor_id)
     return affected
@@ -555,12 +578,13 @@ def remove_leave(db: Session, doctor_id: int, leave_date: dt.date) -> None:
 # --------------------------------------------------------------------------
 # Internal helpers
 # --------------------------------------------------------------------------
-def _free_slot(db: Session, slot_id: int | None) -> None:
+def _free_slot(db: Session, slot_id: int | None, appointment_id: int) -> None:
+    """Release a slot only if this appointment is still the one occupying it."""
     if slot_id is None:
         return
     db.execute(
         update(Slot)
-        .where(Slot.id == slot_id)
+        .where(Slot.id == slot_id, Slot.appointment_id == appointment_id)
         .values(
             status=SLOT_FREE,
             held_by=None,
@@ -568,7 +592,21 @@ def _free_slot(db: Session, slot_id: int | None) -> None:
             appointment_id=None,
             version=Slot.version + 1,
         )
+        .execution_options(synchronize_session=False)
     )
+
+
+def _move_appointment(db: Session, appointment_id: int, *, expect_status: str,
+                      expect_slot: int | None, **values) -> bool:
+    """Compare-and-swap on the appointment row. False if someone changed it first."""
+    slot_matches = Appointment.slot_id.is_(None) if expect_slot is None else Appointment.slot_id == expect_slot
+    res = db.execute(
+        update(Appointment)
+        .where(Appointment.id == appointment_id, Appointment.status == expect_status, slot_matches)
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    return res.rowcount == 1
 
 
 def _load_owned_appointment(db: Session, patient_id: int, appointment_id: int) -> Appointment:

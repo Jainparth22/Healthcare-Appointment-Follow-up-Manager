@@ -25,10 +25,16 @@ class LLMProvider(Protocol):
 
 
 def call_with_timeout(fn, timeout: float):
-    """Run a blocking provider call with a hard timeout (raises TimeoutError)."""
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(fn)
-        return future.result(timeout=timeout)
+    """Stop waiting for a blocking provider call after ``timeout`` seconds.
+
+    The abandoned thread cannot be killed; the SDK clients also get a timeout so
+    that it ends. Do not use ``with``: leaving that block waits for the call.
+    """
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        return pool.submit(fn).result(timeout=timeout)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 # --------------------------------------------------------------------------
@@ -79,7 +85,8 @@ def fallback_previsit(symptoms: str) -> PreVisitSummary:
 def fallback_postvisit(notes: str) -> str:
     trimmed = notes.strip()
     return (
-        "Here is a plain-language summary of your visit:\n\n"
+        "An automatic plain-language summary is not available. "
+        "These are your doctor's notes as written:\n\n"
         f"{trimmed}\n\n"
         "Please follow the medication schedule shown below and complete the "
         "full course as directed. Book a follow-up if your symptoms persist or "

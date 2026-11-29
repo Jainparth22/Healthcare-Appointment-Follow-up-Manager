@@ -22,7 +22,7 @@ class AnthropicProvider:
         if self._client is None:
             import anthropic
 
-            self._client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
+            self._client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY, timeout=settings.LLM_TIMEOUT_SECONDS)
         return self._client
 
     def previsit(self, prompt: str) -> PreVisitSummary:

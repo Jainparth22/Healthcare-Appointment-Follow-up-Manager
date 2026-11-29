@@ -23,7 +23,12 @@ class GeminiProvider:
         if self._client is None:
             from google import genai
 
-            self._client = genai.Client(api_key=settings.GEMINI_API_KEY)
+            from google.genai import types
+
+            self._client = genai.Client(
+                api_key=settings.GEMINI_API_KEY,
+                http_options=types.HttpOptions(timeout=int(settings.LLM_TIMEOUT_SECONDS * 1000)),
+            )
         return self._client
 
     def previsit(self, prompt: str) -> PreVisitSummary:

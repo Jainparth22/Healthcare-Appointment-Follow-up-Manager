@@ -26,6 +26,7 @@ from ..models import (
     User,
 )
 from ..services.notifications import notify_appointment_reminder, notify_medication_reminder
+from ..services.reminders import extend_reminders
 
 APPT_REMINDER_WINDOW_HOURS = 24
 
@@ -60,6 +61,15 @@ def dispatch_medication_reminders_task(limit: int = 200) -> int:
             sent += 1
         db.commit()
         return sent
+    finally:
+        db.close()
+
+
+@celery_app.task(name="reminders.extend")
+def extend_medication_reminders_task() -> int:
+    db = SessionLocal()
+    try:
+        return extend_reminders(db)
     finally:
         db.close()
 

@@ -17,6 +17,8 @@ from celery.schedules import crontab
 
 from .config import settings
 
+settings.require_safe_secret()
+
 celery_app = Celery(
     "hcv",
     broker=settings.celery_broker,
@@ -49,6 +51,7 @@ celery_app.conf.beat_schedule = {
     "expire-stale-holds": {"task": "holds.expire", "schedule": 60.0},
     "sweep-email-outbox": {"task": "email.sweep", "schedule": 120.0},
     "dispatch-medication-reminders": {"task": "reminders.medications", "schedule": 60.0},
+    "extend-medication-reminders": {"task": "reminders.extend", "schedule": crontab(hour=1, minute=30)},
     "dispatch-appointment-reminders": {"task": "reminders.appointments", "schedule": 300.0},
     # Nightly rolling-window slot generation (clinic runs in UTC internally).
     "generate-slot-window": {"task": "slots.generate", "schedule": crontab(hour=2, minute=15)},

@@ -167,7 +167,7 @@ function apptCard(a) {
     a.prescriptions.forEach(p => {
       const rem = (p.reminders || []).length
         ? `<div class="muted" style="margin-top:4px">Reminders: ${p.reminders.slice(0,3).map(r => `${fmtDateTime(r.scheduled_at)} <span class="badge ${esc(r.status)}">${esc(r.status)}</span>`).join(", ")}${p.reminders.length>3?` <span class="muted">+${p.reminders.length-3} more</span>`:""}</div>`
-        : (p.times_per_day ? `<div class="muted">Frequency: ${esc(p.frequency || "")} (${p.times_per_day}×/day, ${p.duration_days} days)</div>` : `<div class="muted">PRN — as needed (no scheduled reminders)</div>`);
+        : (p.times_per_day ? `<div class="muted">Frequency: ${esc(p.frequency || "")} (${p.duration_days} days)</div>` : `<div class="muted">Frequency: ${esc(p.frequency || "not given")} (no reminders scheduled)</div>`);
       parts.push(`<div style="margin-top:8px"><strong>${esc(p.medication_name)}</strong> ${p.dosage ? "("+esc(p.dosage)+")" : ""}${rem}</div>`);
     });
     parts.push(`</div>`);
@@ -470,6 +470,8 @@ async function submitComplete(panel, id) {
   panel.querySelector(".complete-result").innerHTML = `
     <div class="alert success">Visit completed (${r.data.source === "ok" ? "AI summary" : "offline fallback"}).
       ${reminders} medication reminder(s) scheduled. Patient notified.</div>
+    ${r.data.prescriptions.filter(p => p.frequency_understood === false).map(p =>
+      `<div class="alert error">No reminders for ${esc(p.medication_name)}: the frequency "${esc(p.frequency || "")}" was not understood. Tell the patient directly.</div>`).join("")}
     <strong>Patient-friendly summary</strong><p>${esc(pv.summary_text)}</p>`;
   panel.querySelector(".submit-complete").disabled = true;
   toast("Visit completed", "success");

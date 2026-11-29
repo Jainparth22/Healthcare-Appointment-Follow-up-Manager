@@ -56,6 +56,7 @@ SUMMARY_FALLBACK = "fallback"
 SUMMARY_ERROR = "error"
 
 OUTBOX_PENDING = "pending"
+OUTBOX_SENDING = "sending"
 OUTBOX_SENT = "sent"
 OUTBOX_FAILED = "failed"
 OUTBOX_DEAD = "dead"

@@ -52,6 +52,7 @@ async def lifespan(app: FastAPI):
 
 
 def create_app() -> FastAPI:
+    settings.require_safe_secret()
     app = FastAPI(
         title=settings.APP_NAME,
         version="1.0.0",

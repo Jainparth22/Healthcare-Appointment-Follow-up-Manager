@@ -1,17 +1,17 @@
 """Medication-reminder generation from a prescription's frequency text.
 
 Frequency is free text a doctor typed ("twice daily", "every 8 hours",
-"1-0-1", "PRN"). We normalise it to a set of clinic-local dose times, then
-materialise ``medication_reminders`` rows over a bounded horizon. Generation is
-idempotent via the unique ``(prescription_id, scheduled_at)`` constraint, so
-re-running never duplicates. Unparseable frequency falls back to once-daily and
-is flagged (never crashes the visit-completion flow).
+"1-0-1", "once a week", "PRN"). Only text that is fully recognised schedules
+reminders; anything else schedules none and is reported to the doctor.
+Reminders are created up to 30 days ahead and extended daily. Generation is
+idempotent via the unique ``(prescription_id, scheduled_at)`` constraint.
 """
 from __future__ import annotations
 
 import datetime as dt
 import logging
 import re
+from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -35,8 +35,33 @@ _DOSE_TIMES: dict[int, list[dt.time]] = {
     3: [dt.time(8, 0), dt.time(14, 0), dt.time(20, 0)],
     4: [dt.time(8, 0), dt.time(12, 0), dt.time(16, 0), dt.time(20, 0)],
 }
-# Morning / afternoon / night for Indian "M-A-N" notation (e.g. 1-0-1).
+# Morning / afternoon / night for "M-A-N" notation (e.g. 1-0-1), and the four-part form.
 _MAN_TIMES = [dt.time(8, 0), dt.time(14, 0), dt.time(20, 0)]
+_FOUR_TIMES = [dt.time(8, 0), dt.time(13, 0), dt.time(17, 0), dt.time(21, 0)]
+_NIGHT = dt.time(21, 0)
+
+
+@dataclass(frozen=True)
+class Schedule:
+    times: tuple = ()        # clinic-local dose times on a dosing day
+    every_days: int = 1      # 1 = daily, 7 = weekly
+    understood: bool = True  # False: no reminders, and the doctor is told
+
+
+NOT_UNDERSTOOD = Schedule(understood=False)
+
+# Wording that does not change how often a dose is taken.
+_IGNORABLE = re.compile(
+    r"\b(?:(?:after|before|with) (?:food|meals?|breakfast|lunch|dinner)|orally|by mouth|for \d+ (?:days?|weeks?))\b")
+_NIGHT_WORDS = re.compile(r"\b(?:at night|at bedtime|nightly|hs)\b")
+_MORNING_WORDS = re.compile(r"\bin the morning\b")
+_PER_DAY = r"(?: a day| daily| per day)?"
+_DAILY = {
+    1: rf"daily|every day|od|qd|(?:once|one time|1 time|1x){_PER_DAY}",
+    2: rf"bd|bid|(?:twice|two times|2 times|2x){_PER_DAY}",
+    3: rf"tds|tid|(?:thrice|three times|3 times|3x){_PER_DAY}",
+    4: rf"qid|qds|(?:four times|4 times|4x){_PER_DAY}",
+}
 
 
 def _interval_times(hours: int) -> list[dt.time]:
@@ -49,76 +74,76 @@ def _interval_times(hours: int) -> list[dt.time]:
     return out or [dt.time(9, 0)]
 
 
-def parse_frequency(text: str | None) -> tuple[list[dt.time], bool]:
-    """Return (dose_times, parsed_ok).
-
-    ``dose_times`` is empty for PRN / as-needed (no scheduled reminders).
-    ``parsed_ok`` is False when we couldn't interpret the text and fell back.
+def parse_schedule(text: str | None) -> Schedule:
     """
-    if not text or not text.strip():
-        return _DOSE_TIMES[1], True
-    t = text.strip().lower()
+    Read a frequency a doctor typed. The whole text must be recognised: a wrong
+    reminder is worse than none, so anything unfamiliar ("twice a week",
+    "monthly", a taper) schedules nothing.
+    """
+    t = " ".join((text or "").lower().replace(".", "").replace(",", " ").split())
+    if not t:
+        return NOT_UNDERSTOOD
+    if re.search(r"\b(?:prn|sos)\b|as need|as required|when required", t):
+        return Schedule()
 
-    if "prn" in t or "as need" in t or "as required" in t or "when required" in t:
-        return [], True
+    t = " ".join(_IGNORABLE.sub(" ", t).split())
+    at = None
+    if _NIGHT_WORDS.search(t):
+        at, t = _NIGHT, " ".join(_NIGHT_WORDS.sub(" ", t).split())
+    elif _MORNING_WORDS.search(t):
+        at, t = _DOSE_TIMES[1][0], " ".join(_MORNING_WORDS.sub(" ", t).split())
+    once = (at or _DOSE_TIMES[1][0],)
+    if not t:
+        return Schedule(once) if at else NOT_UNDERSTOOD
 
-    # Indian morning-afternoon-night notation: 1-0-1, 1-1-1, 0-0-1, 1/0/1 ...
-    m = re.fullmatch(r"\s*(\d)\s*[-/]\s*(\d)\s*[-/]\s*(\d)\s*", t)
-    if m:
-        parts = [int(x) for x in m.groups()]
-        times = [_MAN_TIMES[i] for i, p in enumerate(parts) if p > 0]
-        return (times or _DOSE_TIMES[1]), True
+    parts = re.fullmatch(r"([0-9]) ?[-/] ?([0-9]) ?[-/] ?([0-9])(?: ?[-/] ?([0-9]))?", t)
+    if parts:
+        doses = [int(x) for x in parts.groups() if x is not None]
+        slots = _FOUR_TIMES if len(doses) == 4 else _MAN_TIMES
+        times = tuple(slot for slot, dose in zip(slots, doses) if dose)
+        return Schedule(times) if times else NOT_UNDERSTOOD
 
-    # "every N hours" / "q8h" / "q 8 h"
-    m = re.search(r"every\s+(\d+)\s*(?:hours?|hrs?|h)\b", t) or re.search(r"\bq\s*(\d+)\s*h\b", t)
-    if m:
-        n = max(1, min(24, int(m.group(1))))
-        return _interval_times(n), True
+    for count, pattern in _DAILY.items():
+        if re.fullmatch(pattern, t):
+            if count == 1:
+                return Schedule(once)
+            return Schedule(tuple(_DOSE_TIMES[count])) if at is None else NOT_UNDERSTOOD
 
-    if any(k in t for k in ("four times", "4 times", "4x", "qid")):
-        return _DOSE_TIMES[4], True
-    if any(k in t for k in ("three times", "thrice", "3 times", "3x", "tid", "tds")):
-        return _DOSE_TIMES[3], True
-    if any(k in t for k in ("twice", "two times", "2 times", "2x", "bid", "bd")):
-        return _DOSE_TIMES[2], True
-    if any(k in t for k in ("once", "one time", "1 time", "1x", "daily", "od", "qd", "every day")):
-        return _DOSE_TIMES[1], True
+    if re.fullmatch(r"(?:once )?weekly|once (?:a|per|every) week|every week", t):
+        return Schedule(once, every_days=7)
+    if re.fullmatch(r"every other day|(?:on )?alternate days?", t):
+        return Schedule(once, every_days=2)
+    found = re.fullmatch(r"every (\d{1,2}) (days?|weeks?)", t)
+    if found and int(found.group(1)) > 0:
+        days = int(found.group(1)) * (7 if found.group(2).startswith("week") else 1)
+        return Schedule(once, every_days=days)
 
-    # Unparseable — safe default, flagged.
-    logger.info("unparseable medication frequency %r; defaulting to once daily", text)
-    return _DOSE_TIMES[1], False
+    found = re.fullmatch(r"(?:every (\d{1,2}) ?(?:hours?|hrs?|h)|q ?(\d{1,2}) ?h)", t)
+    if found:
+        hours = int(found.group(1) or found.group(2))
+        if hours >= 24:
+            return Schedule(once, every_days=hours // 24) if hours % 24 == 0 else NOT_UNDERSTOOD
+        return Schedule(tuple(_interval_times(hours))) if hours > 0 else NOT_UNDERSTOOD
 
-
-def times_per_day(text: str | None) -> int:
-    times, _ = parse_frequency(text)
-    return len(times)
+    logger.info("medication frequency not understood: %r; no reminders scheduled", text)
+    return NOT_UNDERSTOOD
 
 
 def generate_reminders(db: Session, prescription: Prescription) -> int:
-    """Materialise reminder rows for a prescription. Returns count created."""
-    times, _ok = parse_frequency(prescription.frequency)
-    if not times:  # PRN — nothing scheduled
+    """
+    Create reminder rows for the next REMINDER_HORIZON_DAYS of a prescription.
+    Safe to run again: the daily extension job uses it to move the window on.
+    """
+    schedule = parse_schedule(prescription.frequency)
+    if not schedule.times:
         return 0
 
     tz = ZoneInfo(settings.CLINIC_TZ)
     now = utcnow()
-    horizon = min(prescription.duration_days, REMINDER_HORIZON_DAYS)
-    if prescription.duration_days > REMINDER_HORIZON_DAYS:
-        logger.info(
-            "prescription %s spans %s days; capping reminder generation at %s",
-            prescription.id, prescription.duration_days, REMINDER_HORIZON_DAYS,
-        )
-
-    candidates: list[dt.datetime] = []
-    for day in range(horizon):
-        d = prescription.start_date + dt.timedelta(days=day)
-        for tm in times:
-            when = dt.datetime.combine(d, tm, tzinfo=tz).astimezone(UTC)
-            if when > now:
-                candidates.append(when)
-
-    if not candidates:
-        return 0
+    today = now.astimezone(tz).date()
+    start = prescription.start_date
+    end = min(start + dt.timedelta(days=prescription.duration_days),
+              today + dt.timedelta(days=REMINDER_HORIZON_DAYS))
 
     existing = set(
         db.scalars(
@@ -128,21 +153,35 @@ def generate_reminders(db: Session, prescription: Prescription) -> int:
         ).all()
     )
     created = 0
-    for when in candidates:
-        if when in existing:
-            continue
-        db.add(
-            MedicationReminder(
-                prescription_id=prescription.id,
-                patient_id=prescription.patient_id,
-                scheduled_at=when,
-                status=REMINDER_PENDING,
+    for offset in range(0, max((end - start).days, 0), schedule.every_days):
+        day = start + dt.timedelta(days=offset)
+        for tm in schedule.times:
+            when = dt.datetime.combine(day, tm, tzinfo=tz).astimezone(UTC)
+            if when <= now or when in existing:
+                continue
+            db.add(
+                MedicationReminder(
+                    prescription_id=prescription.id,
+                    patient_id=prescription.patient_id,
+                    scheduled_at=when,
+                    status=REMINDER_PENDING,
+                )
             )
-        )
-        created += 1
+            created += 1
 
     try:
         db.commit()
     except IntegrityError:  # concurrent generation raced us — safe to ignore
         db.rollback()
+        return 0
     return created
+
+
+def extend_reminders(db: Session) -> int:
+    """Daily job: schedule further doses for prescriptions longer than the window."""
+    today = utcnow().astimezone(ZoneInfo(settings.CLINIC_TZ)).date()
+    total = 0
+    for prescription in db.scalars(select(Prescription)).all():
+        if prescription.start_date + dt.timedelta(days=prescription.duration_days) > today:
+            total += generate_reminders(db, prescription)
+    return total

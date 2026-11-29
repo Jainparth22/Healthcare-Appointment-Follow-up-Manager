@@ -51,6 +51,7 @@ def create_access_token(user: User) -> str:
     payload = {
         "sub": str(user.id),
         "role": user.role,
+        "typ": "access",
         "iat": int(now.timestamp()),
         "exp": now + dt.timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
     }
@@ -77,6 +78,9 @@ def _user_from_token(token: str | None, db: Session) -> User | None:
     try:
         payload = decode_token(token)
     except jwt.PyJWTError:
+        return None
+    # Only session tokens log a user in. Other signed values must never work here.
+    if payload.get("typ") != "access":
         return None
     sub = payload.get("sub")
     if not sub:
@@ -138,7 +142,7 @@ def verify_csrf(
 
 
 def verify_csrf_header(request: Request) -> None:
-    """CSRF guard for JSON/HTMX endpoints (header-only, no Form field).
+    """CSRF guard for JSON endpoints (header-only, no Form field).
 
     Used where the request body is JSON — declaring a ``Form`` field (as
     ``verify_csrf`` does) would force multipart parsing and break the JSON body.

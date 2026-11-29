@@ -1,6 +1,6 @@
 # DESIGN.md — Healthcare Appointment & Follow-up Manager
 
-This is the required design write-up covering the four graded hard problems:
+This design note covers four hard problems:
 double-booking prevention, slot-hold mechanism, doctor-leave conflict handling,
 and notification-failure handling. It also states how the system degrades when
 external dependencies (LLM, email, calendar, Redis) are unavailable.
@@ -79,14 +79,12 @@ returns the affected count. Removing leave flips `blocked → free`.
 
 ## Notification-failure handling (at-least-once outbox)
 
-Email is never sent inline. Every message is first persisted to `email_outbox`
-with a unique `dedupe_key`, *then* a Celery task delivers it. On failure
-`attempts` is incremented and the row is retried with backoff up to
-`max_attempts`, after which it is marked `dead` (visible to admins). A Beat sweep
-re-drives pending rows every 120s, so a transient SMTP/provider outage self-heals
-and the `dedupe_key` guarantees no duplicate is ever sent. This turns "send an
-email" from a fragile synchronous call into a durable, retryable, exactly-once-
-observable operation.
+Email is not sent inline. A message is written to `email_outbox` with a unique
+`dedupe_key`, then a worker claims the row and sends it. On failure `attempts`
+rises until `max_attempts`, after which the row is `dead` (visible to admins).
+A Beat sweep runs every 120s. Delivery is at-least-once, not exactly-once: a
+crash after the mail server accepts a message resends it. The row is written
+after the booking commits, so a crash between the two loses that message.
 
 ## Graceful degradation
 
@@ -94,6 +92,6 @@ Every external dependency has a safe fallback so the core booking flow never
 breaks: **LLM** → deterministic keyword-based urgency heuristic / templated
 summary, stored with `status='fallback'`; **email** → console backend prints to
 logs; **calendar** → logged no-op when OAuth is unconfigured; **Redis** → cache
-no-ops, locks fail open, rate-limiting fails open, and Celery runs tasks eagerly
+no-ops, locks fail open, rate-limiting fails open, and tasks run inline only when configured to
 in-process. The result is a system that runs with **zero external infrastructure**
 locally yet scales to the full Redis + Celery + Postgres topology unchanged.

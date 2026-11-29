@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from ..config import settings
@@ -132,7 +132,19 @@ def complete_visit(
         raise NotFound("Appointment not found")
     if appt.doctor_id != d.id:
         raise Forbidden("Not your appointment")
-    if appt.status == APPT_COMPLETED:
+    if appt.status == APPT_CONFIRMED:
+        # Claim the visit. Of several simultaneous requests only one gets a row;
+        # the claim and the prescriptions are committed together below.
+        claimed = db.execute(
+            update(Appointment)
+            .where(Appointment.id == appt.id, Appointment.status == APPT_CONFIRMED)
+            .values(status=APPT_COMPLETED, doctor_notes=payload.doctor_notes)
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        if claimed != 1:
+            db.rollback()
+            raise Conflict("This visit is already being completed")
+    elif appt.status == APPT_COMPLETED:
         # Idempotent: replay prior result without duplicating prescriptions
         existing = db.scalars(select(Summary).where(Summary.appointment_id == appt.id, Summary.kind == "postvisit").order_by(Summary.created_at.desc())).first()
         if existing and existing.data_json:
@@ -145,44 +157,35 @@ def complete_visit(
             except Exception:
                 pass
         raise Conflict("This visit is already completed")
-    if appt.status != APPT_CONFIRMED:
+    else:
         raise Conflict("Only confirmed appointments can be completed")
 
-    appt.doctor_notes = payload.doctor_notes
-    appt.status = APPT_COMPLETED
+    today = dt.datetime.now(ZoneInfo(settings.CLINIC_TZ)).date()
+    prescriptions = []
+    for p in payload.prescriptions:
+        schedule = reminders.parse_schedule(p.frequency)
+        prescriptions.append(
+            Prescription(
+                appointment_id=appt.id,
+                patient_id=appt.patient_id,
+                doctor_id=d.id,
+                medication_name=p.medication_name,
+                dosage=p.dosage,
+                frequency=p.frequency,
+                times_per_day=len(schedule.times),
+                duration_days=p.duration_days,
+                instructions=p.instructions,
+                start_date=today,
+            )
+        )
+    db.add_all(prescriptions)
     db.commit()
     db.refresh(appt)
 
-    # Post-visit summary (LLM + deterministic fallback).
-    summary = generate_postvisit_summary(db, appt, payload.doctor_notes)
-    postvisit = PostVisitSummary.model_validate_json(summary.data_json)
-
-    # Prescriptions + medication reminders.
-    today = dt.datetime.now(ZoneInfo(settings.CLINIC_TZ)).date()
     created_prescriptions = []
-    for p in payload.prescriptions:
-        tpd_list, _is_prn = reminders.parse_frequency(p.frequency or "")
-        # PRN stays 0 and generates no reminders; otherwise count dose times (at least 1)
-        if tpd_list:
-            times = len(tpd_list)
-        else:
-            times = 0 if _is_prn else 1
-        presc = Prescription(
-            appointment_id=appt.id,
-            patient_id=appt.patient_id,
-            doctor_id=d.id,
-            medication_name=p.medication_name,
-            dosage=p.dosage,
-            frequency=p.frequency,
-            times_per_day=times,
-            duration_days=p.duration_days,
-            instructions=p.instructions,
-            start_date=today,
-        )
-        db.add(presc)
-        db.commit()
+    for presc in prescriptions:
         db.refresh(presc)
-        n = reminders.generate_reminders(db, presc)
+        schedule = reminders.parse_schedule(presc.frequency)
         created_prescriptions.append(
             {
                 "id": presc.id,
@@ -190,9 +193,14 @@ def complete_visit(
                 "dosage": presc.dosage,
                 "frequency": presc.frequency,
                 "duration_days": presc.duration_days,
-                "reminders_scheduled": n,
+                "reminders_scheduled": reminders.generate_reminders(db, presc),
+                "frequency_understood": schedule.understood,
             }
         )
+
+    # Post-visit summary (LLM + deterministic fallback), after the data is safe.
+    summary = generate_postvisit_summary(db, appt, payload.doctor_notes)
+    postvisit = PostVisitSummary.model_validate_json(summary.data_json)
 
     notifications.notify_postvisit_ready(appt, postvisit)
 
