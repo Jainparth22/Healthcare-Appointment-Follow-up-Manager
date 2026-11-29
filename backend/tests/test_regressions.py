@@ -187,3 +187,26 @@ def test_ai_timeout_returns_on_time():
     with pytest.raises(Exception):
         call_with_timeout(lambda: time.sleep(3), 0.3)
     assert time.monotonic() - started < 1.5
+
+
+def test_losing_a_race_with_redis_up_is_a_conflict_not_a_crash(monkeypatch, fake_redis):
+    from app.infra import locks
+
+    monkeypatch.setattr(locks, "get_redis", lambda: fake_redis)
+    with pytest.raises(Conflict):
+        with locks.slot_lock(1) as got:
+            assert got
+            raise Conflict("Slot was just taken")
+
+
+def test_lock_fails_open_when_redis_errors(monkeypatch):
+    from app.infra import locks
+
+    class Broken:
+        def set(self, *args, **kwargs):
+            raise ConnectionError("down")
+
+    monkeypatch.setattr(locks, "get_redis", lambda: Broken())
+    with locks.slot_lock(1) as got:
+        assert got
+
