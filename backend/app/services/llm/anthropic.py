@@ -1,11 +1,11 @@
 """Optional Anthropic (Claude) provider — set LLM_PROVIDER=anthropic to use.
 
-Pre-visit uses structured outputs via ``messages.parse``; post-visit is text.
+Both calls use structured outputs via ``messages.parse`` plus a system prompt.
 """
 from __future__ import annotations
 
 from ...config import settings
-from ...schemas import PreVisitSummary
+from ...schemas import PostVisitDraft, PreVisitSummary
 
 
 class AnthropicProvider:
@@ -25,24 +25,28 @@ class AnthropicProvider:
             self._client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
         return self._client
 
-    def previsit(self, prompt: str) -> PreVisitSummary:
-        client = self._client_or_raise()
-        resp = client.messages.parse(
+    def _parse(self, prompt: str, system: str, schema):
+        resp = self._client_or_raise().messages.parse(
             model=self.model,
             max_tokens=1024,
+            system=system,
             messages=[{"role": "user", "content": prompt}],
-            output_format=PreVisitSummary,
+            output_format=schema,
         )
         return resp.parsed_output
 
-    def postvisit(self, prompt: str) -> str:
-        client = self._client_or_raise()
-        resp = client.messages.create(
-            model=self.model,
-            max_tokens=1024,
+    def complete_text(self, prompt: str, system: str) -> str:
+        resp = self._client_or_raise().messages.create(
+            model=self.model, max_tokens=800, system=system,
             messages=[{"role": "user", "content": prompt}],
         )
         text = "".join(b.text for b in resp.content if getattr(b, "type", None) == "text").strip()
         if not text:
             raise RuntimeError("Empty response from Anthropic")
         return text
+
+    def previsit(self, prompt: str, system: str) -> PreVisitSummary:
+        return self._parse(prompt, system, PreVisitSummary)
+
+    def postvisit(self, prompt: str, system: str) -> PostVisitDraft:
+        return self._parse(prompt, system, PostVisitDraft)

@@ -53,14 +53,23 @@ class Settings(BaseSettings):
     HOLD_MINUTES: int = 10          # how long a slot stays reserved during form-fill
     SLOT_WINDOW_DAYS: int = 60      # rolling horizon of pre-generated slots
     LOCK_TTL_MS: int = 5000         # Redis slot-lock TTL
+    MAX_ACTIVE_APPOINTMENTS: int = 5    # per patient (holding + confirmed)
+    CANCEL_CUTOFF_HOURS: int = 4        # cancelling later than this is flagged late_cancel
+    NO_SHOW_GRACE_MINUTES: int = 15     # a visit may be marked no-show this long after its start
+    WAITLIST_MAX_ACTIVE: int = 5
+    COMPLETE_EARLY_GRACE_MINUTES: int = 60  # a visit may be completed this long before its start
 
     # ---- LLM ----
     LLM_PROVIDER: str = "gemini"    # gemini | anthropic
-    LLM_TIMEOUT_SECONDS: float = 20.0
+    LLM_TIMEOUT_SECONDS: float = 12.0
+    LLM_BREAKER_THRESHOLD: int = 3      # consecutive failures before skipping the LLM
+    LLM_BREAKER_COOLDOWN_SECONDS: float = 60.0
+    # Post-visit AI drafts reach the patient only after a doctor approves them.
+    REQUIRE_SUMMARY_APPROVAL: bool = True
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-3.6-flash"
     ANTHROPIC_API_KEY: str = ""
-    ANTHROPIC_MODEL: str = "claude-opus-5"
+    ANTHROPIC_MODEL: str = "claude-sonnet-5-5"
 
     # ---- Email ----
     EMAIL_BACKEND: str = "console"  # console | smtp | sendgrid
@@ -73,6 +82,35 @@ class Settings(BaseSettings):
     SMTP_PASSWORD: str = ""
     SMTP_USE_TLS: bool = True
     SENDGRID_API_KEY: str = ""
+
+    # ---- Payments. PAYMENTS_ENABLED=false (default) keeps booking free. ----
+    PAYMENTS_ENABLED: bool = False
+    PAYMENT_PROVIDER: str = "mock"  # mock | razorpay
+    RAZORPAY_KEY_ID: str = ""
+    RAZORPAY_KEY_SECRET: str = ""
+    RAZORPAY_WEBHOOK_SECRET: str = ""
+
+    # ---- Privacy / policy ----
+    # Symptom/notes text goes to a third-party LLM only for patients who opted in.
+    REQUIRE_AI_CONSENT: bool = True
+    SUMMARY_NUDGE_HOURS: int = 4  # remind a doctor about drafts waiting longer than this
+
+    # ---- Invoices ----
+    CLINIC_GSTIN: str = ""
+    CLINIC_ADDRESS: str = ""
+    GST_RATE_PERCENT: float = 0.0  # healthcare services are normally exempt (0)
+
+    # ---- Documents / metrics ----
+    UPLOAD_DIR: str = "./uploads"
+    MAX_UPLOAD_MB: int = 5
+    METRICS_TOKEN: str = ""  # empty = /metrics disabled
+
+    # ---- SMS / WhatsApp (Twilio). SMS_BACKEND=console just prints. ----
+    SMS_BACKEND: str = "console"  # console | twilio
+    TWILIO_ACCOUNT_SID: str = ""
+    TWILIO_AUTH_TOKEN: str = ""
+    TWILIO_FROM: str = ""
+    TWILIO_WHATSAPP_FROM: str = ""
 
     # ---- Google Calendar ----
     GOOGLE_CLIENT_ID: str = ""
@@ -114,6 +152,27 @@ class Settings(BaseSettings):
             return self.FERNET_KEY.encode()
         digest = hashlib.sha256(self.SECRET_KEY.encode()).digest()
         return base64.urlsafe_b64encode(digest)
+
+
+_DEFAULT_SECRET = "dev-secret-change-me-in-production"
+
+
+def production_problems(s: "Settings") -> list[str]:
+    """Unsafe settings that must never reach production."""
+    problems: list[str] = []
+    if s.SECRET_KEY == _DEFAULT_SECRET or len(s.SECRET_KEY) < 32:
+        problems.append("SECRET_KEY must be a unique random value of at least 32 characters")
+    if s.DEBUG:
+        problems.append("DEBUG must be false")
+    if not s.COOKIE_SECURE:
+        problems.append("COOKIE_SECURE must be true (cookies are served over HTTPS)")
+    if s.SEED_ADMIN_PASSWORD == "admin12345":
+        problems.append("SEED_ADMIN_PASSWORD still has the demo default")
+    if s.is_sqlite:
+        problems.append("DATABASE_URL points at SQLite; use Postgres in production")
+    if getattr(s, "PAYMENTS_ENABLED", False) and getattr(s, "PAYMENT_PROVIDER", "") == "mock":
+        problems.append("PAYMENT_PROVIDER=mock lets anyone book for free; use a real provider")
+    return problems
 
 
 @lru_cache

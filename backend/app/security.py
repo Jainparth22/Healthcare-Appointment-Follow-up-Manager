@@ -51,6 +51,7 @@ def create_access_token(user: User) -> str:
     payload = {
         "sub": str(user.id),
         "role": user.role,
+        "tv": user.token_version or 0,  # bump User.token_version to revoke every token
         "iat": int(now.timestamp()),
         "exp": now + dt.timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
     }
@@ -79,9 +80,14 @@ def _user_from_token(token: str | None, db: Session) -> User | None:
     except jwt.PyJWTError:
         return None
     sub = payload.get("sub")
-    if not sub:
+    if not sub or payload.get("purpose"):  # reset/verify tokens are not session tokens
         return None
-    return db.get(User, int(sub))
+    user = db.get(User, int(sub))
+    if user is None or not user.is_active:
+        return None
+    if int(payload.get("tv", 0)) != (user.token_version or 0):
+        return None  # revoked (logout-all / password change / deactivation)
+    return user
 
 
 def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:

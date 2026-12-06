@@ -90,6 +90,9 @@ def get_db():
     """FastAPI dependency yielding a session that is always closed."""
     db = SessionLocal()
     try:
+        from .services import runtime_settings  # lazy: services import this module
+
+        runtime_settings.maybe_refresh(db)
         yield db
     finally:
         db.close()

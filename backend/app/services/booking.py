@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import uuid
 from dataclasses import dataclass
 from zoneinfo import ZoneInfo
 
@@ -24,7 +25,8 @@ from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..database import utcnow
-from ..errors import Conflict, Forbidden, NotFound
+from ..errors import BadRequest, Conflict, Forbidden, NotFound
+from . import events
 from ..infra.cache import bump_doctor_version, cached_json, doctor_version
 from ..infra.locks import slot_lock
 from ..models import (
@@ -33,13 +35,20 @@ from ..models import (
     APPT_CONFIRMED,
     APPT_EXPIRED,
     APPT_HOLDING,
+    APPT_NO_SHOW,
+    FU_BOOKED,
+    FU_PENDING,
     SLOT_BLOCKED,
     SLOT_BOOKED,
     SLOT_FREE,
     SLOT_HELD,
     Appointment,
     DoctorLeave,
+    Dependent,
+    DoctorBlock,
     DoctorProfile,
+    FollowUp,
+    PatientProfile,
     Slot,
 )
 
@@ -72,8 +81,12 @@ def _is_leave(db: Session, doctor_id: int, d: dt.date) -> bool:
 # --------------------------------------------------------------------------
 # Slot materialisation (idempotent)
 # --------------------------------------------------------------------------
-def _generate_rows(doctor: DoctorProfile, d: dt.date) -> list[dict]:
+def _generate_rows(doctor: DoctorProfile, d: dt.date, blocks: list[tuple[dt.time, dt.time]] | None = None) -> list[dict]:
     tz = _clinic_tz()
+    block_windows = [
+        (dt.datetime.combine(d, b0).replace(tzinfo=tz), dt.datetime.combine(d, b1).replace(tzinfo=tz))
+        for b0, b1 in (blocks or [])
+    ]
     now = utcnow()
     dur = dt.timedelta(minutes=doctor.slot_duration_min)
     rows: list[dict] = []
@@ -85,7 +98,8 @@ def _generate_rows(doctor: DoctorProfile, d: dt.date) -> list[dict]:
         while cur + dur <= end:
             s_utc = cur.astimezone(UTC)
             e_utc = (cur + dur).astimezone(UTC)
-            if s_utc > now:  # never generate past slots
+            blocked = any(cur < b1 and cur + dur > b0 for b0, b1 in block_windows)
+            if s_utc > now and not blocked:  # never generate past or blocked slots
                 rows.append(
                     {
                         "doctor_id": doctor.id,
@@ -133,15 +147,22 @@ def _insert_ignore(db: Session, rows: list[dict]) -> None:
                 pass
 
 
-def ensure_slots_for_date(db: Session, doctor_id: int, d: dt.date) -> None:
+def ensure_slots_for_date(db: Session, doctor_id: int, d: dt.date, *, commit: bool = True) -> None:
     """Lazily materialise a doctor's slots for one date (idempotent)."""
     doctor = db.get(DoctorProfile, doctor_id)
     if doctor is None or not doctor.active:
         return
     if _is_leave(db, doctor_id, d):
         return
-    _insert_ignore(db, _generate_rows(doctor, d))
-    db.commit()
+    blocks = [
+        (b.start_time, b.end_time)
+        for b in db.scalars(
+            select(DoctorBlock).where(DoctorBlock.doctor_id == doctor_id, DoctorBlock.block_date == d)
+        ).all()
+    ]
+    _insert_ignore(db, _generate_rows(doctor, d, blocks))
+    if commit:
+        db.commit()
 
 
 def generate_rolling_window(db: Session, days: int | None = None) -> int:
@@ -164,15 +185,16 @@ def regenerate_future_free_slots(db: Session, doctor_id: int) -> None:
     outside the new hours simply remains a valid appointment and is logged.
     """
     now = utcnow()
+    # One transaction: patients never observe the gap between delete and re-create.
     db.execute(
         delete(Slot).where(
             Slot.doctor_id == doctor_id, Slot.status == SLOT_FREE, Slot.start_time > now
         )
     )
-    db.commit()
     today = now.astimezone(_clinic_tz()).date()
     for offset in range(settings.SLOT_WINDOW_DAYS):
-        ensure_slots_for_date(db, doctor_id, today + dt.timedelta(days=offset))
+        ensure_slots_for_date(db, doctor_id, today + dt.timedelta(days=offset), commit=False)
+    db.commit()
     bump_doctor_version(doctor_id)
 
 
@@ -243,8 +265,40 @@ def _live_self_hold(db: Session, patient_id: int, slot: Slot) -> Appointment | N
     return appt
 
 
-def hold_slot(db: Session, patient_id: int, slot_id: int) -> Appointment:
-    """Phase 1: reserve a FREE slot for this patient (free → held)."""
+def _check_patient_limits(db: Session, patient_id: int, slot: Slot) -> None:
+    """Abuse / sanity guard: a patient cannot hoard slots or be in two places."""
+    active = db.scalars(
+        select(Appointment).where(
+            Appointment.patient_id == patient_id,
+            Appointment.status.in_((APPT_HOLDING, APPT_CONFIRMED)),
+        )
+    ).all()
+    if len(active) >= settings.MAX_ACTIVE_APPOINTMENTS:
+        raise Conflict(
+            f"You already have {len(active)} active appointments; cancel one before booking another"
+        )
+    for a in active:
+        if (
+            a.scheduled_start and a.scheduled_end
+            and a.scheduled_start < slot.end_time and a.scheduled_end > slot.start_time
+        ):
+            raise Conflict("You already have another appointment that overlaps this time")
+
+
+def hold_slot(
+    db: Session,
+    patient_id: int,
+    slot_id: int,
+    *,
+    dependent_id: int | None = None,
+    visit_type: str = "in_person",
+    follow_up_id: int | None = None,
+    allow_started: bool = False,
+) -> Appointment:
+    """Phase 1: reserve a FREE slot for this patient (free → held).
+
+    ``allow_started`` lets front-desk staff book the slot a walk-in patient is
+    standing in front of (it may have begun a few minutes ago)."""
     slot = db.get(Slot, slot_id)
     if slot is None:
         raise NotFound("Slot not found")
@@ -253,8 +307,28 @@ def hold_slot(db: Session, patient_id: int, slot_id: int) -> Appointment:
         if mine is not None:
             return mine
         raise Conflict("Slot is not available")
-    if slot.start_time <= utcnow():
+    if (slot.end_time if allow_started else slot.start_time) <= utcnow():
         raise Conflict("Slot is in the past")
+
+    if visit_type not in ("in_person", "teleconsult"):
+        raise BadRequest("visit_type must be in_person or teleconsult")
+    doctor = db.get(DoctorProfile, slot.doctor_id)
+    if visit_type == "teleconsult" and not (doctor and doctor.teleconsult_enabled):
+        raise Conflict("This doctor does not offer teleconsultations")
+    if dependent_id is not None:
+        dep = db.get(Dependent, dependent_id)
+        if dep is None or dep.owner_id != patient_id:
+            raise Forbidden("Not your dependent")
+    follow_up = None
+    if follow_up_id is not None:
+        follow_up = db.get(FollowUp, follow_up_id)
+        if follow_up is None or follow_up.patient_id != patient_id:
+            raise NotFound("Follow-up not found")
+        if follow_up.status != FU_PENDING:
+            raise Conflict("This follow-up is already booked or closed")
+        if follow_up.doctor_id != slot.doctor_id:
+            raise Conflict("A follow-up must be booked with the same doctor")
+    _check_patient_limits(db, patient_id, slot)
 
     with slot_lock(slot_id) as got_lock:
         if not got_lock:
@@ -291,10 +365,19 @@ def hold_slot(db: Session, patient_id: int, slot_id: int) -> Appointment:
             status=APPT_HOLDING,
             scheduled_start=slot.start_time,
             scheduled_end=slot.end_time,
+            dependent_id=dependent_id,
+            visit_type=visit_type,
+            follow_up_id=follow_up_id,
         )
         db.add(appt)
         db.flush()  # obtain appt.id
+        if visit_type == "teleconsult":
+            appt.meeting_url = f"https://meet.jit.si/hcv-{uuid.uuid4().hex[:16]}"
         db.execute(update(Slot).where(Slot.id == slot_id).values(appointment_id=appt.id))
+        if follow_up is not None:
+            follow_up.status = FU_BOOKED
+            follow_up.booked_appointment_id = appt.id
+        events.record(db, appt.id, events.HELD, patient_id, slot_id=slot_id, visit_type=visit_type)
         db.commit()
         db.refresh(appt)
 
@@ -307,6 +390,7 @@ def set_symptoms(db: Session, patient_id: int, appointment_id: int, symptoms: st
     if appt.status not in (APPT_HOLDING, APPT_CONFIRMED):
         raise Conflict("Cannot attach symptoms to this appointment")
     appt.symptoms = symptoms
+    events.record(db, appt.id, events.SYMPTOMS, patient_id)
     db.commit()
     db.refresh(appt)
     return appt
@@ -319,6 +403,10 @@ def confirm_appointment(db: Session, patient_id: int, appointment_id: int) -> Ap
         return appt  # idempotent
     if appt.status != APPT_HOLDING:
         raise Conflict("Appointment is not in a holdable state")
+
+    from . import payments  # local import: payments does not import booking, but keep this layer light
+
+    payments.ensure_paid_if_required(db, appt)
 
     now = utcnow()
     res = db.execute(
@@ -336,10 +424,21 @@ def confirm_appointment(db: Session, patient_id: int, appointment_id: int) -> Ap
         raise Conflict("Your hold expired — please pick a slot again")
 
     appt.status = APPT_CONFIRMED
+    events.record(db, appt.id, events.CONFIRMED, patient_id)
     db.commit()
     db.refresh(appt)
     bump_doctor_version(appt.doctor_id)
     return appt
+
+
+def _release_follow_up(db: Session, appt: Appointment) -> None:
+    """A cancelled/expired booking returns its follow-up to the pending pool."""
+    if appt.follow_up_id is None:
+        return
+    fu = db.get(FollowUp, appt.follow_up_id)
+    if fu is not None and fu.status == FU_BOOKED and fu.booked_appointment_id == appt.id:
+        fu.status = FU_PENDING
+        fu.booked_appointment_id = None
 
 
 def cancel_appointment(db: Session, appointment_id: int, *, by_user_id: int, is_admin: bool = False) -> Appointment:
@@ -352,9 +451,16 @@ def cancel_appointment(db: Session, appointment_id: int, *, by_user_id: int, is_
         return appt
 
     slot_id = appt.slot_id
+    late = False
+    if appt.status == APPT_CONFIRMED and appt.scheduled_start is not None and not is_admin:
+        late = appt.scheduled_start - utcnow() < dt.timedelta(hours=settings.CANCEL_CUTOFF_HOURS)
     _free_slot(db, slot_id)
     appt.status = APPT_CANCELLED
+    appt.cancelled_by = "admin" if is_admin else "patient"
+    appt.late_cancel = late
     appt.slot_id = None  # detach so the slot can be recycled
+    _release_follow_up(db, appt)
+    events.record(db, appt.id, events.CANCELLED, by_user_id, late=late, slot_id=slot_id)
     db.commit()
     db.refresh(appt)
     bump_doctor_version(appt.doctor_id)
@@ -401,6 +507,7 @@ def reschedule_appointment(db: Session, patient_id: int, appointment_id: int, ne
         appt.slot_id = new_slot_id
         appt.scheduled_start = new_slot.start_time
         appt.scheduled_end = new_slot.end_time
+        events.record(db, appt.id, events.RESCHEDULED, patient_id, old_slot=old_slot_id, new_slot=new_slot_id)
         db.commit()
         db.refresh(appt)
 
@@ -408,8 +515,12 @@ def reschedule_appointment(db: Session, patient_id: int, appointment_id: int, ne
     return appt
 
 
-def expire_stale_holds(db: Session) -> list[int]:
-    """Beat job: return expired holds to FREE. Returns affected appointment ids."""
+def expire_stale_holds(db: Session, freed_slots: list[int] | None = None) -> list[int]:
+    """Beat job: return expired holds to FREE. Returns affected appointment ids.
+
+    If ``freed_slots`` is given it is filled with the slot ids that became free, so
+    the caller can offer them to the waitlist (side effects stay out of this layer).
+    """
     now = utcnow()
     stale = db.scalars(
         select(Slot).where(Slot.status == SLOT_HELD, Slot.hold_expires_at < now)
@@ -434,8 +545,12 @@ def expire_stale_holds(db: Session) -> list[int]:
             if appt and appt.status == APPT_HOLDING:
                 appt.status = APPT_EXPIRED
                 appt.slot_id = None
+                _release_follow_up(db, appt)
+                events.record(db, appt.id, events.EXPIRED, None, slot_id=slot.id)
                 affected.append(appt.id)
             doctor_ids.add(slot.doctor_id)
+            if freed_slots is not None:
+                freed_slots.append(slot.id)
     db.commit()
     for did in doctor_ids:
         bump_doctor_version(did)
@@ -501,8 +616,11 @@ def apply_leave(db: Session, doctor_id: int, leave_date: dt.date, reason: str | 
                 event_id_doctor=appt.google_event_id_doctor,
             )
         )
+        events.record(db, appt.id, events.LEAVE_CANCELLED, None, slot_id=appt.slot_id, leave_date=leave_date)
         appt.status = APPT_CANCELLED
+        appt.cancelled_by = "clinic"
         appt.slot_id = None
+        _release_follow_up(db, appt)
 
     # Block every free/held/booked slot that day.
     db.execute(
@@ -538,18 +656,211 @@ def remove_leave(db: Session, doctor_id: int, leave_date: dt.date) -> None:
         )
     )
     start_utc, end_utc = _day_bounds_utc(leave_date)
+    _unblock(db, doctor_id, start_utc, end_utc)
+    db.commit()
+    bump_doctor_version(doctor_id)
+
+
+def suggest_alternatives(db: Session, doctor_id: int, after: dt.date, limit: int = 3) -> list[dict]:
+    """Nearest free slots after ``after``: first with the same doctor, then with
+    other active doctors of the same specialisation. Used so a leave-cancellation
+    email can say *where to go next* instead of just "cancelled"."""
+    doctor = db.get(DoctorProfile, doctor_id)
+    if doctor is None:
+        return []
+    start_utc, _ = _day_bounds_utc(after + dt.timedelta(days=1))
+    # make sure the near future is materialised
+    for off in range(1, 8):
+        ensure_slots_for_date(db, doctor_id, after + dt.timedelta(days=off))
+    out: list[dict] = []
+    same = db.scalars(
+        select(Slot)
+        .where(Slot.doctor_id == doctor_id, Slot.status == SLOT_FREE, Slot.start_time >= start_utc)
+        .order_by(Slot.start_time)
+        .limit(limit)
+    ).all()
+    for s in same:
+        out.append({"slot_id": s.id, "start_time": s.start_time, "doctor_name": doctor.user.full_name,
+                    "specialisation": doctor.specialisation})
+    if len(out) < limit:
+        others = db.scalars(
+            select(DoctorProfile).where(
+                DoctorProfile.specialisation == doctor.specialisation,
+                DoctorProfile.active.is_(True),
+                DoctorProfile.id != doctor_id,
+            )
+        ).all()
+        extra: list[Slot] = []
+        for o in others:
+            ensure_slots_for_date(db, o.id, max(after, utcnow().astimezone(_clinic_tz()).date()))
+            extra += db.scalars(
+                select(Slot)
+                .where(Slot.doctor_id == o.id, Slot.status == SLOT_FREE, Slot.start_time > utcnow())
+                .order_by(Slot.start_time)
+                .limit(limit)
+            ).all()
+        for s in sorted(extra, key=lambda x: x.start_time)[: limit - len(out)]:
+            d = db.get(DoctorProfile, s.doctor_id)
+            out.append({"slot_id": s.id, "start_time": s.start_time, "doctor_name": d.user.full_name,
+                        "specialisation": d.specialisation})
+    return out
+
+
+def _covered(db: Session, doctor_id: int, slot: Slot) -> bool:
+    """Is this slot still inside a leave day or a partial block?"""
+    local_day = slot.start_time.astimezone(_clinic_tz()).date()
+    if _is_leave(db, doctor_id, local_day):
+        return True
+    for b in db.scalars(
+        select(DoctorBlock).where(DoctorBlock.doctor_id == doctor_id, DoctorBlock.block_date == local_day)
+    ).all():
+        tz = _clinic_tz()
+        b0 = dt.datetime.combine(local_day, b.start_time).replace(tzinfo=tz)
+        b1 = dt.datetime.combine(local_day, b.end_time).replace(tzinfo=tz)
+        if slot.start_time < b1 and slot.end_time > b0:
+            return True
+    return False
+
+
+def _unblock(db: Session, doctor_id: int, start_utc: dt.datetime, end_utc: dt.datetime) -> list[int]:
+    """Reopen blocked slots in a window unless a leave day / block still covers them."""
+    freed: list[int] = []
+    slots = db.scalars(
+        select(Slot).where(
+            Slot.doctor_id == doctor_id, Slot.status == SLOT_BLOCKED,
+            Slot.start_time < end_utc, Slot.end_time > start_utc,
+        )
+    ).all()
+    for s in slots:
+        if not _covered(db, doctor_id, s):
+            s.status = SLOT_FREE
+            s.version += 1
+            freed.append(s.id)
+    return freed
+
+
+def apply_block(
+    db: Session, doctor_id: int, d: dt.date, start: dt.time, end: dt.time, reason: str | None
+) -> list[AffectedAppointment]:
+    """Partial-day absence: cancel overlapping appointments and block the window."""
+    if end <= start:
+        raise BadRequest("end_time must be after start_time")
+    doctor = db.get(DoctorProfile, doctor_id)
+    if doctor is None:
+        raise NotFound("Doctor not found")
+    existing = db.scalar(
+        select(DoctorBlock.id).where(
+            DoctorBlock.doctor_id == doctor_id, DoctorBlock.block_date == d,
+            DoctorBlock.start_time == start, DoctorBlock.end_time == end,
+        )
+    )
+    if existing is None:
+        db.add(DoctorBlock(doctor_id=doctor_id, block_date=d, start_time=start, end_time=end, reason=reason))
+        db.flush()
+    tz = _clinic_tz()
+    w0 = dt.datetime.combine(d, start).replace(tzinfo=tz).astimezone(UTC)
+    w1 = dt.datetime.combine(d, end).replace(tzinfo=tz).astimezone(UTC)
+
+    affected: list[AffectedAppointment] = []
+    appts = db.scalars(
+        select(Appointment)
+        .join(Slot, Appointment.slot_id == Slot.id)
+        .where(
+            Slot.doctor_id == doctor_id, Slot.start_time < w1, Slot.end_time > w0,
+            Appointment.status.in_((APPT_HOLDING, APPT_CONFIRMED)),
+        )
+    ).all()
+    for appt in appts:
+        affected.append(
+            AffectedAppointment(
+                appointment_id=appt.id, patient_id=appt.patient_id, patient_email=appt.patient.email,
+                patient_name=appt.patient.full_name, doctor_name=doctor.user.full_name,
+                doctor_email=getattr(doctor.user, "email", None),
+                start_time=appt.scheduled_start or w0,
+                event_id_patient=appt.google_event_id_patient, event_id_doctor=appt.google_event_id_doctor,
+            )
+        )
+        events.record(db, appt.id, events.LEAVE_CANCELLED, None, slot_id=appt.slot_id, block=str(d))
+        appt.status = APPT_CANCELLED
+        appt.cancelled_by = "clinic"
+        appt.slot_id = None
+        _release_follow_up(db, appt)
     db.execute(
         update(Slot)
         .where(
-            Slot.doctor_id == doctor_id,
-            Slot.start_time >= start_utc,
-            Slot.start_time < end_utc,
-            Slot.status == SLOT_BLOCKED,
+            Slot.doctor_id == doctor_id, Slot.start_time < w1, Slot.end_time > w0,
+            Slot.status.in_((SLOT_FREE, SLOT_HELD, SLOT_BOOKED)),
         )
-        .values(status=SLOT_FREE, version=Slot.version + 1)
+        .values(status=SLOT_BLOCKED, held_by=None, hold_expires_at=None, appointment_id=None,
+                version=Slot.version + 1)
     )
     db.commit()
     bump_doctor_version(doctor_id)
+    return affected
+
+
+def remove_block(db: Session, doctor_id: int, block_id: int) -> list[int]:
+    b = db.get(DoctorBlock, block_id)
+    if b is None or b.doctor_id != doctor_id:
+        raise NotFound("Block not found")
+    tz = _clinic_tz()
+    w0 = dt.datetime.combine(b.block_date, b.start_time).replace(tzinfo=tz).astimezone(UTC)
+    w1 = dt.datetime.combine(b.block_date, b.end_time).replace(tzinfo=tz).astimezone(UTC)
+    db.delete(b)
+    db.flush()
+    freed = _unblock(db, doctor_id, w0, w1)
+    db.commit()
+    bump_doctor_version(doctor_id)
+    return freed
+
+
+# --------------------------------------------------------------------------
+# Front-desk / doctor operations: check-in and no-show
+# --------------------------------------------------------------------------
+def check_in(db: Session, appointment_id: int, actor_id: int) -> Appointment:
+    appt = db.get(Appointment, appointment_id)
+    if appt is None:
+        raise NotFound("Appointment not found")
+    if appt.status != APPT_CONFIRMED:
+        raise Conflict("Only confirmed appointments can be checked in")
+    if appt.checked_in_at is None:
+        appt.checked_in_at = utcnow()
+        events.record(db, appt.id, events.CHECKED_IN, actor_id)
+        db.commit()
+        db.refresh(appt)
+    return appt
+
+
+def mark_no_show(db: Session, appointment_id: int, actor_id: int) -> Appointment:
+    """Confirmed + not checked in + the visit time has passed -> no-show."""
+    appt = db.get(Appointment, appointment_id)
+    if appt is None:
+        raise NotFound("Appointment not found")
+    if appt.status != APPT_CONFIRMED:
+        raise Conflict("Only confirmed appointments can be marked no-show")
+    if appt.checked_in_at is not None:
+        raise Conflict("The patient has already checked in")
+    earliest = (appt.scheduled_start or utcnow()) + dt.timedelta(minutes=settings.NO_SHOW_GRACE_MINUTES)
+    if utcnow() < earliest:
+        raise Conflict("Too early to mark a no-show; wait until the grace period after the start time")
+    res = db.execute(
+        update(Appointment)
+        .where(Appointment.id == appt.id, Appointment.status == APPT_CONFIRMED)
+        .values(status=APPT_NO_SHOW)
+    )
+    if res.rowcount != 1:
+        db.rollback()
+        raise Conflict("Appointment state changed; reload and retry")
+    profile = db.scalar(select(PatientProfile).where(PatientProfile.user_id == appt.patient_id))
+    if profile is None:
+        profile = PatientProfile(user_id=appt.patient_id, no_show_count=0)
+        db.add(profile)
+    profile.no_show_count = (profile.no_show_count or 0) + 1
+    _release_follow_up(db, appt)
+    events.record(db, appt.id, events.NO_SHOW, actor_id)
+    db.commit()
+    db.refresh(appt)
+    return appt
 
 
 # --------------------------------------------------------------------------

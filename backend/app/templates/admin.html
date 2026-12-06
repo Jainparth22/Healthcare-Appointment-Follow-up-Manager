@@ -6,6 +6,10 @@
 <a href="/admin#patients">🙍 Patients</a>
 <a href="/admin#appointments">🗓 Appointments</a>
 <a href="/admin#outbox">✉️ Outbox</a>
+<a href="/admin#analytics">📊 Analytics</a>
+<a href="/admin/settings">⚙ Settings</a>
+<a href="/admin/reference">📚 Drugs &amp; codes</a>
+<a href="/admin#audit">🛡 Audit log</a>
 {% endblock %}
 {% block content %}
 <section class="ov-card">
@@ -15,6 +19,12 @@
   </div>
   <div id="admin-stats" class="ov-grid" style="margin-top:14px"></div>
   <div id="admin-recent" style="margin-top:14px"></div>
+</section>
+
+<section class="ov-card" style="margin-top:18px" id="analytics">
+  <div class="row space-between"><h3>Analytics (last 30 days)</h3>
+  <button class="btn-ghost" id="refresh-analytics" type="button">Refresh</button></div>
+  <div id="analytics-body" style="margin-top:12px"></div>
 </section>
 
 <div class="ov-cols">
@@ -52,6 +62,14 @@
     <label>Specialisation<input name="specialisation" placeholder="e.g. Cardiology" required></label>
     <label>Bio (optional)<textarea name="bio" rows="2"></textarea></label>
     <div class="row">
+      <label style="flex:1">Medical registration no. <small class="muted">(printed on prescriptions)</small><input name="registration_no" placeholder="e.g. MMC-2011/03/1234"></label>
+      <label style="flex:1">Qualifications<input name="qualifications" placeholder="MBBS, MD"></label>
+    </div>
+    <div class="row">
+      <label style="flex:1">Consultation fee (₹)<input type="number" name="consultation_fee" value="0" min="0" step="1"></label>
+      <label style="flex:1;display:flex;gap:8px;align-items:center"><input type="checkbox" name="teleconsult_enabled"> Offers video visits</label>
+    </div>
+    <div class="row">
       <label style="flex:1">Slot duration (min)<input type="number" name="slot_duration_min" value="30" min="5" max="240"></label>
       <label style="flex:1">Phone (optional)<input name="phone"></label>
     </div>
@@ -71,6 +89,23 @@
     </div>
   </div>
   <div style="overflow-x:auto;margin-top:12px"><table id="outbox-table"><thead><tr><th>To</th><th>Subject</th><th>Kind</th><th>Status</th><th>Attempts</th><th>Error</th></tr></thead><tbody></tbody></table></div>
+</section>
+
+<section class="ov-card" style="margin-top:18px" id="audit">
+  <div class="row space-between"><h3>Audit log</h3>
+  <button class="btn-ghost" id="refresh-audit" type="button">Refresh</button></div>
+  <p class="muted">Who viewed or changed clinical records. Newest first.</p>
+  <div style="overflow-x:auto;margin-top:12px"><table id="audit-table"><thead><tr><th>When</th><th>Who</th><th>Action</th><th>Record</th><th>Patient</th></tr></thead><tbody></tbody></table></div>
+</section>
+
+<section class="ov-card" style="margin-top:18px">
+  <h3>Front-desk account</h3>
+  <form id="staff-form" class="stack">
+    <div class="grid-2"><label>Name<input name="full_name" required></label>
+    <label>Email<input type="email" name="email" required></label></div>
+    <label>Password<input type="password" name="password" minlength="8" required></label>
+    <button class="btn-ghost" type="submit">Create staff account</button>
+  </form>
 </section>
 
 <template id="wh-template">

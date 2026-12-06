@@ -15,10 +15,28 @@
     <label>Date<input type="date" id="slot-date"></label>
     <div id="slot-list" class="slots"></div>
     <p id="slot-empty" class="muted hidden">No open slots on this day. Try another date.</p>
+    <div id="wl-box" class="hidden" style="margin-top:10px">
+      <button class="btn-ghost" id="wl-join" type="button">Notify me if a slot opens in the next 14 days</button>
+    </div>
   </div>
 
   <div class="card" id="booking-panel">
     <div id="step-idle" class="muted">Select a slot to begin booking.</div>
+
+    <div id="step-extras" class="hidden">
+      <div class="grid-2">
+        <label>Visit for
+          <select id="bk-dependent"><option value="">Myself</option></select></label>
+        <label>Visit type
+          <select id="bk-visit-type"><option value="in_person">In person</option>
+          <option value="teleconsult" id="bk-tele-opt" hidden>Video consultation</option></select></label>
+      </div>
+      <p class="muted" id="bk-fee"></p>
+      <label id="bk-consent-wrap" class="hidden" style="display:flex;gap:8px;align-items:flex-start">
+        <input type="checkbox" id="bk-consent" style="margin-top:4px">
+        <span>Allow an AI service to read my symptoms to prepare a summary for my doctor. Without this, a basic offline check is used instead. <a href="/privacy" target="_blank">Privacy</a></span>
+      </label>
+    </div>
 
     <div id="step-symptoms" class="hidden">
       <h3>2. Describe your symptoms</h3>
@@ -26,14 +44,31 @@
       <div id="hold-timer" class="alert" style="margin:8px 0;padding:8px 10px;font-weight:600">Hold: --:--</div>
       <p class="muted" style="font-size:12px">Complete symptoms & confirm before the timer expires or you'll need to re-pick a slot.</p>
       <textarea id="symptoms" rows="5" placeholder="e.g. Chest tightness for two days, worse on exertion, mild shortness of breath."></textarea>
+      <details style="margin:8px 0"><summary class="muted">Optional details (helps your doctor)</summary>
+        <div class="grid-2" style="margin-top:8px">
+          <label>For how many days?<input type="number" id="in-days" min="0" max="3650"></label>
+          <label>Severity (1-10)<input type="number" id="in-sev" min="1" max="10"></label>
+          <label>Medicines you take<input id="in-meds" maxlength="500"></label>
+          <label>Allergies<input id="in-allergies" maxlength="500"></label>
+        </div>
+        <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="in-worse"> Getting worse</label>
+        <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="in-preg"> Pregnant</label>
+      </details>
       <button class="btn" id="submit-symptoms" type="button">Analyse &amp; preview</button>
     </div>
 
     <div id="step-previsit" class="hidden">
       <h3>3. Pre-visit summary <span id="previsit-source" class="tag"></span></h3>
       <div id="hold-timer-previsit" class="alert" style="margin:8px 0;padding:8px 10px;font-weight:600">Hold: --:--</div>
+      <div id="previsit-emergency" class="alert error hidden" style="font-weight:600"></div>
       <div id="previsit-body"></div>
+      <p class="muted" id="previsit-disclaimer" style="font-size:12px"></p>
       <button class="btn" id="confirm-btn" type="button">Confirm appointment</button>
+    </div>
+
+    <div id="step-pay" class="hidden">
+      <div class="alert">A consultation fee applies: <strong id="pay-amount"></strong>. Pay to confirm your slot.</div>
+      <button class="btn" id="pay-btn" type="button">Pay &amp; confirm</button>
     </div>
 
     <div id="step-done" class="hidden">

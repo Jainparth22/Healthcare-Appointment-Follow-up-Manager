@@ -1,0 +1,96 @@
+{% extends "base_app.html" %}
+{% block page %}p-profile{% endblock %}
+{% block content %}
+<h1>Profile &amp; family</h1>
+<p class="muted">This context helps your doctor and the AI pre-visit summary be accurate. You control it; only your treating doctors see it.</p>
+
+<div class="ov-cols">
+  <section class="ov-card">
+    <h3>Health profile</h3>
+    <form id="profile-form" class="stack">
+      <div class="grid-2">
+        <label>Date of birth<input type="date" name="date_of_birth"></label>
+        <label>Sex<select name="sex"><option value="">-</option><option>female</option><option>male</option><option>other</option></select></label>
+        <label>Blood group<input name="blood_group" maxlength="5" placeholder="O+"></label>
+        <label>Phone<input name="phone" placeholder="+91..."></label>
+      </div>
+      <label>Allergies<textarea name="allergies" rows="2" placeholder="e.g. penicillin, peanuts"></textarea></label>
+      <label>Long-term conditions<textarea name="conditions" rows="2" placeholder="e.g. diabetes, asthma"></textarea></label>
+      <label>Current medicines<textarea name="current_medications" rows="2"></textarea></label>
+      <div class="grid-2">
+        <label>Emergency contact<input name="emergency_contact_name"></label>
+        <label>Emergency phone<input name="emergency_contact_phone"></label>
+        <label>Language for visit summaries
+          <select name="language"><option value="en">English</option><option value="hi">Hindi</option><option value="mr">Marathi</option><option value="ta">Tamil</option><option value="te">Telugu</option><option value="bn">Bengali</option><option value="gu">Gujarati</option><option value="kn">Kannada</option><option value="ml">Malayalam</option><option value="pa">Punjabi</option></select></label>
+        <label>Reminders by
+          <select name="notify_channel"><option value="email">Email only</option><option value="sms">Email + SMS</option><option value="whatsapp">Email + WhatsApp</option></select></label>
+      </div>
+      <h4 style="margin:6px 0 0">My daily routine <small class="muted">(medicine reminders follow it)</small></h4>
+      <div class="grid-2">
+        <label>Morning<input type="time" name="dose_morning"></label>
+        <label>Afternoon<input type="time" name="dose_afternoon"></label>
+        <label>Evening<input type="time" name="dose_evening"></label>
+        <label>Night<input type="time" name="dose_night"></label>
+      </div>
+      <h4 style="margin:6px 0 0">Privacy</h4>
+      <label style="display:flex;gap:8px;align-items:flex-start"><input type="checkbox" name="ai_consent" style="margin-top:4px">
+        <span>Allow AI processing of my symptoms and visit notes to prepare summaries (sent to an external AI provider).</span></label>
+      <label style="display:flex;gap:8px;align-items:flex-start"><input type="checkbox" name="share_history" style="margin-top:4px">
+        <span>Let other doctors I see read my earlier visits (otherwise only the doctor who treated me can).</span></label>
+      <button class="btn" type="submit">Save profile</button>
+      <span class="muted" id="profile-meta"></span>
+    </form>
+  </section>
+
+  <section>
+    <div class="ov-card">
+      <h3>Family members</h3>
+      <p class="muted">Book on behalf of a child or parent. Messages come to you.</p>
+      <div id="dep-list" class="list"></div>
+      <form id="dep-form" class="stack" style="margin-top:12px">
+        <div class="grid-2">
+          <label>Name<input name="full_name" required></label>
+          <label>Relation<select name="relation"><option>child</option><option>parent</option><option>spouse</option><option>other</option></select></label>
+          <label>Date of birth<input type="date" name="date_of_birth"></label>
+          <label>Allergies<input name="allergies"></label>
+        </div>
+        <button class="btn-ghost" type="submit">Add family member</button>
+      </form>
+    </div>
+
+    <div class="ov-card" style="margin-top:18px">
+      <h3>Documents</h3>
+      <p class="muted">Lab reports and photos (PDF / PNG / JPEG, max 5 MB).</p>
+      <div id="doc-list" class="list"></div>
+      <form id="doc-form" style="margin-top:12px"><input type="file" name="file" accept=".pdf,.png,.jpg,.jpeg" required>
+        <button class="btn-ghost" type="submit">Upload</button></form>
+    </div>
+
+    <div class="ov-card" style="margin-top:18px">
+      <h3>Waitlist</h3>
+      <div id="wl-list" class="list"><p class="muted">Loading…</p></div>
+    </div>
+
+    <div class="ov-card" style="margin-top:18px">
+      <h3>My data</h3>
+      <p class="muted">Download everything the clinic holds about you, or close your account. Medical records are kept (de-identified) for the legally required period; documents, profile and family members are erased.</p>
+      <a class="btn-ghost" href="/api/profile/export" download>Download my data (JSON)</a>
+      <form id="del-form" class="stack" style="margin-top:12px">
+        <label>Password<input type="password" name="password" required></label>
+        <label>Type DELETE to confirm<input name="confirm" required></label>
+        <button class="btn-ghost btn-danger" type="submit">Delete my account</button>
+      </form>
+    </div>
+
+    <div class="ov-card" style="margin-top:18px">
+      <h3>Security</h3>
+      <form id="pw-form" class="stack">
+        <label>Current password<input type="password" name="current_password" autocomplete="current-password" required></label>
+        <label>New password<input type="password" name="new_password" minlength="8" autocomplete="new-password" required></label>
+        <button class="btn-ghost" type="submit">Change password</button>
+      </form>
+      <button class="btn-ghost btn-danger" id="logout-all" type="button" style="margin-top:10px">Sign out of all devices</button>
+    </div>
+  </section>
+</div>
+{% endblock %}

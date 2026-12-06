@@ -25,13 +25,23 @@ from .errors import DomainError
 from .logging_config import configure_logging, log, request_id_var
 from .routers import (
     admin,
+    admin_ops,
+    admin_settings,
+    ai,
     appointments,
     auth,
+    clinical,
+    documents,
+    payments,
+    printables,
+    quick,
     doctors,
     health,
     integrations,
     pages,
+    profile,
     visits,
+    workflow,
 )
 
 logger = logging.getLogger("app.access")
@@ -42,10 +52,27 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     configure_logging(settings.LOG_LEVEL)
+    if settings.ENV.lower() in ("production", "prod"):
+        from .config import production_problems
+
+        problems = production_problems(settings)
+        if problems:
+            raise RuntimeError("Refusing to start in production: " + "; ".join(problems))
     # SQLite (dev/tests) has no migration story — create tables directly.
     # Postgres deployments run `alembic upgrade head` instead.
     if settings.is_sqlite:
         Base.metadata.create_all(bind=engine)
+    from .services import runtime_settings
+
+    runtime_settings.maybe_refresh()
+    try:  # reference data (drugs, interactions, ICD) so a fresh deploy is usable immediately
+        from .database import SessionLocal
+        from .services import drugdb
+
+        with SessionLocal() as _db:
+            drugdb.seed_if_empty(_db)
+    except Exception as exc:  # noqa: BLE001 - tables may not exist yet (migrations pending)
+        logging.getLogger("app.access").warning("reference-data seeding skipped: %s", exc)
     log(logger, logging.INFO, "startup", env=settings.ENV, sqlite=settings.is_sqlite)
     yield
     log(logger, logging.INFO, "shutdown")
@@ -81,6 +108,12 @@ def create_app() -> FastAPI:
             raise
         elapsed = (time.perf_counter() - started) * 1000
         response.headers["X-Request-ID"] = rid
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        if settings.COOKIE_SECURE:
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         log(
             logger, logging.INFO, "request",
             method=request.method, path=request.url.path,
@@ -100,7 +133,18 @@ def create_app() -> FastAPI:
     app.include_router(doctors.router)
     app.include_router(appointments.router)
     app.include_router(visits.router)
+    app.include_router(profile.router)
+    app.include_router(workflow.router)
     app.include_router(admin.router)
+    app.include_router(admin_ops.router)
+    app.include_router(admin_settings.router)
+    app.include_router(ai.router)
+    app.include_router(clinical.router)
+    app.include_router(clinical.admin)
+    app.include_router(payments.router)
+    app.include_router(documents.router)
+    app.include_router(printables.router)
+    app.include_router(quick.router)
     app.include_router(integrations.router)
     app.include_router(pages.router)  # HTML pages last (owns "/")
 

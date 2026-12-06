@@ -1,0 +1,45 @@
+{% extends "base_app.html" %}
+{% block page %}admin-reference{% endblock %}
+{% block nav %}
+<a href="/admin">◎ Overview</a>
+<a href="/admin/settings">⚙ Settings</a>
+<a href="/admin/reference" class="active">📚 Drugs &amp; codes</a>
+{% endblock %}
+{% block content %}
+<h1>Drugs, interactions &amp; diagnosis codes</h1>
+<p class="muted">The clinic ships with a <strong>curated starter set</strong>, not a complete formulary or the full ICD list. Load your complete lists here (CSV) to extend it. Prescribing checks and diagnosis search use whatever is loaded.</p>
+
+<div class="ov-cols">
+  <section class="ov-card">
+    <div class="row space-between"><h3>What is loaded</h3><button class="btn-ghost" id="ref-seed" type="button">Add missing starter data</button></div>
+    <div id="ref-summary" class="muted" style="margin-top:8px">Loading…</div>
+
+    <h3 style="margin-top:22px">Look something up</h3>
+    <div class="row"><input id="ref-q" placeholder="Drug or brand, e.g. Dolo"><button class="btn-ghost" id="ref-search" type="button">Search</button></div>
+    <div id="ref-results" class="list" style="margin-top:10px"></div>
+  </section>
+
+  <section>
+    <div class="ov-card">
+      <h3>Import drugs (CSV)</h3>
+      <p class="muted">Columns: <code>generic_name, classes, brands, atc_code, max_daily_mg, forms, notes</code>. Use <code>|</code> between several classes or brands. Existing drugs are updated.</p>
+      <form id="imp-drugs" class="row"><input type="file" name="file" accept=".csv" required><button class="btn" type="submit">Import</button></form>
+    </div>
+    <div class="ov-card" style="margin-top:18px">
+      <h3>Import ICD-10 codes (CSV)</h3>
+      <p class="muted">Columns: <code>code, title, chapter</code>. <code>E119</code> and <code>E11.9</code> are both accepted.</p>
+      <form id="imp-icd" class="row"><input type="file" name="file" accept=".csv" required><button class="btn" type="submit">Import</button></form>
+    </div>
+    <div class="ov-card" style="margin-top:18px">
+      <h3>Add an interaction rule</h3>
+      <p class="muted">Use a drug name (paracetamol) or a class (nsaid, ssri…). <em>Major</em> and <em>contraindicated</em> stop the prescription until the doctor gives a reason; <em>moderate</em> only warns.</p>
+      <form id="rule-form" class="stack">
+        <div class="grid-2"><label>Drug / class A<input name="a" required></label><label>Drug / class B<input name="b" required></label></div>
+        <label>Severity<select name="severity"><option>moderate</option><option selected>major</option><option>contraindicated</option></select></label>
+        <label>Message shown to the doctor<input name="message" required minlength="5"></label>
+        <button class="btn-ghost" type="submit">Add rule</button>
+      </form>
+    </div>
+  </section>
+</div>
+{% endblock %}

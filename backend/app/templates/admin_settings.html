@@ -1,0 +1,16 @@
+{% extends "base_app.html" %}
+{% block page %}admin-settings{% endblock %}
+{% block nav %}
+<a href="/admin">◎ Overview</a>
+<a href="/admin/settings" class="active">⚙ Settings</a>
+<a href="/admin/reference">📚 Drugs &amp; codes</a>
+{% endblock %}
+{% block content %}
+<div class="row space-between">
+  <div><h1>Clinic settings</h1>
+  <p class="muted">Operational rules you can change without a deployment. Changes apply to every server within about 20 seconds and are recorded in the audit log.
+  Secrets (API keys, passwords, the database) are deliberately <strong>not</strong> editable here.</p></div>
+  <button class="btn" id="save-settings" type="button">Save changes</button>
+</div>
+<div id="settings-groups" style="margin-top:14px"></div>
+{% endblock %}

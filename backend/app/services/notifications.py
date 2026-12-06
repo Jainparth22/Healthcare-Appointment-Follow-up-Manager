@@ -152,12 +152,13 @@ def notify_reschedule(appt: Appointment) -> None:
 
 def _send_cancellation(
     *, to_email: str, patient_name: str, doctor_name: str, when: str,
-    appointment_id: int, dedupe_key: str, reason: str | None,
+    appointment_id: int, dedupe_key: str, reason: str | None, extra_text: str = "",
 ) -> None:
     why = f"\n\nReason: {reason}" if reason else ""
     text = (
         f"Hi {patient_name},\n\n"
-        f"Your appointment with Dr. {doctor_name} for {when} has been cancelled.{why}\n\n"
+        f"Your appointment with Dr. {doctor_name} for {when} has been cancelled.{why}\n"
+        f"{extra_text}\n"
         f"You can book a new appointment any time from your patient portal.\n\n— {_clinic()}"
     )
     enqueue_email(
@@ -204,8 +205,11 @@ def notify_cancellation(appt: Appointment, *, reason: str | None = None) -> None
         _trigger_calendar("delete", appt.id)
 
 
-def notify_leave_cancellations(affected: list[AffectedAppointment], leave_date: dt.date) -> None:
-    """Cancellation notices for every appointment hit by a doctor's leave."""
+def notify_leave_cancellations(
+    affected: list[AffectedAppointment], leave_date: dt.date, extra_text: str = ""
+) -> None:
+    """Cancellation notices for every appointment hit by a doctor's leave.
+    ``extra_text`` (nearest alternative slots) is appended to the patient email."""
     reason = "the doctor is unavailable on this date"
     for a in affected:
         # Patient notice (with calendar delete via _send_cancellation)
@@ -217,6 +221,7 @@ def notify_leave_cancellations(affected: list[AffectedAppointment], leave_date: 
             appointment_id=a.appointment_id,
             dedupe_key=f"appt:{a.appointment_id}:leave:{leave_date.isoformat()}",
             reason=reason,
+            extra_text=extra_text,
         )
         # Doctor summary per affected appointment
         if getattr(a, "doctor_email", None):

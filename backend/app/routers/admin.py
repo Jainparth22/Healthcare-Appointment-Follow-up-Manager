@@ -33,7 +33,7 @@ from ..schemas import (
 )
 from ..infra import idempotency, ratelimit
 from ..infra.cache import bump_search_version
-from ..security import require_role, verify_csrf_header
+from ..security import get_current_user, require_role, verify_csrf_header
 from ..services import booking, notifications
 from ..services.accounts import register_user
 
@@ -48,6 +48,10 @@ def _doctor_out(d: DoctorProfile) -> dict:
         "bio": d.bio,
         "slot_duration_min": d.slot_duration_min,
         "active": d.active,
+        "consultation_fee": d.consultation_fee,
+        "teleconsult_enabled": d.teleconsult_enabled,
+        "registration_no": d.registration_no,
+        "qualifications": d.qualifications,
     }
 
 
@@ -89,6 +93,10 @@ def create_doctor(
         specialisation=payload.specialisation,
         bio=payload.bio,
         slot_duration_min=payload.slot_duration_min,
+        consultation_fee=payload.consultation_fee,
+        teleconsult_enabled=payload.teleconsult_enabled,
+        registration_no=payload.registration_no,
+        qualifications=payload.qualifications,
         active=True,
     )
     db.add(doctor)
@@ -144,6 +152,14 @@ def update_doctor(
     if payload.slot_duration_min is not None and payload.slot_duration_min != d.slot_duration_min:
         d.slot_duration_min = payload.slot_duration_min
         duration_changed = True
+    if payload.registration_no is not None:
+        d.registration_no = payload.registration_no.strip() or None
+    if payload.qualifications is not None:
+        d.qualifications = payload.qualifications.strip() or None
+    if payload.consultation_fee is not None:
+        d.consultation_fee = payload.consultation_fee
+    if payload.teleconsult_enabled is not None:
+        d.teleconsult_enabled = payload.teleconsult_enabled
     if payload.active is not None:
         d.active = payload.active
     db.commit()
@@ -201,7 +217,17 @@ def add_leave(
     if cached:
         return JSONResponse(cached["body"], status_code=cached["status_code"])
     affected = booking.apply_leave(db, doctor_id, payload.leave_date, payload.reason)
-    notifications.notify_leave_cancellations(affected, payload.leave_date)
+    from ..services import notify_flow, payments
+
+    for a in affected:  # clinic-initiated cancellation: always refund
+        _appt = db.get(Appointment, a.appointment_id)
+        if _appt is not None:
+            payments.refund_for_cancellation(db, _appt)
+
+    alternatives = booking.suggest_alternatives(db, doctor_id, payload.leave_date) if affected else []
+    notifications.notify_leave_cancellations(
+        affected, payload.leave_date, notify_flow.alternatives_text(alternatives)
+    )
     body = {
         "leave_date": payload.leave_date.isoformat(),
         "cancelled_appointments": len(affected),
@@ -220,6 +246,19 @@ def remove_leave(
     db: Session = Depends(get_db),
 ):
     booking.remove_leave(db, doctor_id, leave_date)
+    # The day's slots are bookable again: offer them to anyone waiting.
+    from sqlalchemy import select as _select
+
+    from ..services import waitlist
+
+    start_utc, end_utc = booking._day_bounds_utc(leave_date)
+    freed = db.scalars(
+        _select(Slot.id).where(
+            Slot.doctor_id == doctor_id, Slot.start_time >= start_utc, Slot.start_time < end_utc,
+            Slot.status == "free",
+        ).order_by(Slot.start_time)
+    ).all()
+    waitlist.offer_freed_slots(db, list(freed))
     return {"detail": "leave removed", "leave_date": leave_date.isoformat()}
 
 
@@ -255,7 +294,17 @@ def get_stats(db: Session = Depends(get_db)):
 
 
 @router.get("/patients")
-def list_patients(limit: int = Query(default=50, ge=1, le=200), db: Session = Depends(get_db)):
+def list_patients(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=200),
+    admin: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from ..services import events as _ev
+
+    _ev.audit(db, actor=admin, action="list_patients", resource="patients",
+              ip=request.client.host if request.client else None)
+    db.commit()
     rows = db.scalars(select(User).where(User.role == ROLE_PATIENT).order_by(User.created_at.desc()).limit(limit)).all()
     return [{"id": u.id, "full_name": u.full_name, "email": u.email, "phone": u.phone, "created_at": u.created_at.isoformat()} for u in rows]
 

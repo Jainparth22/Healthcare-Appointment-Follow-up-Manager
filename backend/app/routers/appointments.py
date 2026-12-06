@@ -26,9 +26,10 @@ from ..models import (
     Summary,
     User,
 )
-from ..schemas import AppointmentOut, HoldIn, PreVisitSummary, RescheduleIn, SymptomsIn
+from ..schemas import AI_DISCLAIMER, AppointmentOut, HoldIn, PreVisitSummary, RescheduleIn, SymptomsIn
 from ..security import require_role, verify_csrf_header
-from ..services import booking, notifications
+from ..services import booking, coding, health_context, notifications, payments, waitlist
+from ..services import vitals as vitals_service
 from ..services.llm.service import generate_previsit_summary
 
 router = APIRouter(prefix="/api/appointments", tags=["appointments"])
@@ -38,18 +39,29 @@ def _appt_body(appt: Appointment) -> dict:
     return AppointmentOut.model_validate(appt).model_dump(mode="json")
 
 
-def _latest_summary(db: Session, appointment_id: int, kind: str) -> dict | None:
-    row = db.scalars(
-        select(Summary)
-        .where(Summary.appointment_id == appointment_id, Summary.kind == kind)
-        .order_by(Summary.created_at.desc())
-    ).first()
+def _latest_summary(db: Session, appointment_id: int, kind: str, *, approved_only: bool = False) -> dict | None:
+    q = select(Summary).where(Summary.appointment_id == appointment_id, Summary.kind == kind)
+    if approved_only:
+        q = q.where(Summary.approval_status == "approved")
+    row = db.scalars(q.order_by(Summary.id.desc())).first()
     if row is None or not row.data_json:
         return None
     try:
         return json.loads(row.data_json)
     except (ValueError, TypeError):
         return None
+
+
+def _translation(db: Session, appointment_id: int) -> dict | None:
+    row = db.scalars(
+        select(Summary)
+        .where(Summary.appointment_id == appointment_id, Summary.kind == SUMMARY_POSTVISIT,
+               Summary.approval_status == "approved")
+        .order_by(Summary.id.desc())
+    ).first()
+    if row is None or not row.translation_json:
+        return None
+    return {"language": row.translation_lang, **json.loads(row.translation_json)}
 
 
 @router.post("/hold", response_model=AppointmentOut, status_code=201)
@@ -68,8 +80,13 @@ def hold(
     if cached:
         return JSONResponse(cached["body"], status_code=cached["status_code"])
 
-    appt = booking.hold_slot(db, patient.id, payload.slot_id)
+    appt = booking.hold_slot(
+        db, patient.id, payload.slot_id,
+        dependent_id=payload.dependent_id, visit_type=payload.visit_type, follow_up_id=payload.follow_up_id,
+    )
     body = _appt_body(appt)
+    body["visit_type"] = appt.visit_type
+    body["meeting_url"] = appt.meeting_url
     slot = db.get(Slot, payload.slot_id)
     from ..config import settings as _s
     if slot and slot.hold_expires_at:
@@ -90,12 +107,19 @@ def submit_symptoms(
 ):
     """Attach symptoms and generate the pre-visit summary (LLM + fallback)."""
     appt = booking.set_symptoms(db, patient.id, appointment_id, payload.symptoms)
-    summary = generate_previsit_summary(db, appt)
+    if payload.intake is not None:
+        appt.intake_json = json.dumps(payload.intake.model_dump(exclude_none=True))
+        db.commit()
+    consent = health_context.ai_consent(db, patient.id)
+    summary = generate_previsit_summary(db, appt, health_context.llm_profile_text(db, appt), allow_llm=consent)
     previsit = PreVisitSummary.model_validate_json(summary.data_json)
     return {
         "appointment": _appt_body(appt),
         "previsit": previsit.model_dump(),
         "source": summary.status,  # "ok" (LLM) or "fallback"
+        "disclaimer": AI_DISCLAIMER,
+        "ai_consented": consent,
+        "emergency": previsit.urgency_level == "High",
     }
 
 
@@ -115,6 +139,7 @@ def confirm(
         return JSONResponse(cached["body"], status_code=cached["status_code"])
 
     appt = booking.confirm_appointment(db, patient.id, appointment_id)
+    waitlist.on_confirmed(db, appt.id)
     notifications.notify_booking_confirmed(appt)
     body = _appt_body(appt)
     if idem_key:
@@ -136,8 +161,12 @@ def cancel(
     cached = idempotency.get_cached("cancel", idem_key, patient.id) if idem_key else None
     if cached:
         return JSONResponse(cached["body"], status_code=cached["status_code"])
+    freed_slot = db.get(Appointment, appointment_id).slot_id if db.get(Appointment, appointment_id) else None
     appt = booking.cancel_appointment(db, appointment_id, by_user_id=patient.id)
+    payments.refund_for_cancellation(db, appt)
     notifications.notify_cancellation(appt)
+    if freed_slot is not None:
+        waitlist.offer_for_slot(db, freed_slot)
     body = _appt_body(appt)
     if idem_key:
         idempotency.store("cancel", idem_key, patient.id, 200, body)
@@ -232,15 +261,27 @@ def my_appointments(
                 "id": a.id,
                 "status": a.status,
                 "symptoms": a.symptoms,
-                "doctor_notes": a.doctor_notes,
+                "doctor_notes": a.doctor_notes if a.status != "completed" or _latest_summary(db, a.id, SUMMARY_POSTVISIT, approved_only=True) else None,
                 "scheduled_start": a.scheduled_start.isoformat() if a.scheduled_start else None,
                 "created_at": a.created_at.isoformat(),
                 "doctor_id": a.doctor_id,
                 "doctor_name": a.doctor.user.full_name if a.doctor else None,
                 "specialisation": a.doctor.specialisation if a.doctor else None,
                 "previsit": _latest_summary(db, a.id, SUMMARY_PREVISIT),
-                "postvisit": _latest_summary(db, a.id, SUMMARY_POSTVISIT),
+                "postvisit": _latest_summary(db, a.id, SUMMARY_POSTVISIT, approved_only=True),
+                "postvisit_translation": _translation(db, a.id),
+                "diagnoses": coding.for_appointment(db, a.id)
+                if _latest_summary(db, a.id, SUMMARY_POSTVISIT, approved_only=True) else [],
+                "vitals": [vitals_service.to_dict(v) for v in vitals_service.for_appointment(db, a.id)],
+                "postvisit_pending": _latest_summary(db, a.id, SUMMARY_POSTVISIT) is not None
+                and _latest_summary(db, a.id, SUMMARY_POSTVISIT, approved_only=True) is None,
                 "prescriptions": presc_out,
+                "visit_type": a.visit_type,
+                "meeting_url": a.meeting_url if a.status in ("holding", "confirmed") else None,
+                "dependent_id": a.dependent_id,
+                "follow_up_id": a.follow_up_id,
+                "late_cancel": a.late_cancel,
+                "checked_in": a.checked_in_at is not None,
             }
         )
     return out

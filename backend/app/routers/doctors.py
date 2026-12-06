@@ -30,6 +30,8 @@ def _doctor_out(d: DoctorProfile) -> dict:
         "bio": d.bio,
         "slot_duration_min": d.slot_duration_min,
         "active": d.active,
+        "consultation_fee": d.consultation_fee,
+        "teleconsult_enabled": d.teleconsult_enabled,
     }
 
 

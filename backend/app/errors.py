@@ -25,6 +25,10 @@ class Forbidden(DomainError):
     status_code = 403
 
 
+class PaymentRequired(DomainError):
+    status_code = 402
+
+
 class NotFound(DomainError):
     status_code = 404
 

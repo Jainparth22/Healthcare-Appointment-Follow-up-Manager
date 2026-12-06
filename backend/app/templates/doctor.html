@@ -2,15 +2,32 @@
 {% block page %}doctor{% endblock %}
 {% block nav %}
 <a href="/doctor" class="active">◉ Schedule</a>
-<a href="/doctor" style="opacity:.6">📅 My appointments</a>
+<a href="#approvals">✔ Summaries to approve</a>
+<a href="#followups">↻ Follow-ups</a>
 {% endblock %}
 {% block content %}
+<datalist id="drug-list"></datalist>
 <section class="ov-card">
   <div class="row space-between">
     <h2>Schedule — holding &amp; confirmed visits</h2>
     <button class="btn-ghost" id="refresh-schedule" type="button">Refresh</button>
   </div>
   <div id="schedule" class="list" style="margin-top:14px"></div>
+</section>
+
+<section class="ov-card" style="margin-top:18px" id="approvals">
+  <div class="row space-between">
+    <div><h3 style="margin:0">Summaries awaiting your approval</h3>
+    <span class="muted">AI drafts reach the patient only after you review (and optionally edit) them.</span></div>
+    <button class="btn-ghost" id="refresh-approvals" type="button">Refresh</button>
+  </div>
+  <div id="approvals-list" class="list" style="margin-top:14px"></div>
+</section>
+
+<section class="ov-card" style="margin-top:18px" id="followups">
+  <h3 style="margin:0">Pending follow-ups</h3>
+  <span class="muted">Patients you asked to come back who have not booked yet.</span>
+  <div id="followups-list" class="list" style="margin-top:14px"></div>
 </section>
 
 <section class="ov-card" style="margin-top:18px">

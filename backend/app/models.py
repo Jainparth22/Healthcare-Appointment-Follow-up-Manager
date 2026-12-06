@@ -18,6 +18,7 @@ import datetime as dt
 from sqlalchemy import (
     Boolean,
     Date,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -36,7 +37,7 @@ from .database import Base, UTCDateTime, utcnow
 ROLE_PATIENT = "patient"
 ROLE_DOCTOR = "doctor"
 ROLE_ADMIN = "admin"
-ROLES = (ROLE_PATIENT, ROLE_DOCTOR, ROLE_ADMIN)
+ROLES = (ROLE_PATIENT, ROLE_DOCTOR, ROLE_ADMIN, "staff")
 
 SLOT_FREE = "free"
 SLOT_HELD = "held"
@@ -48,12 +49,17 @@ APPT_CONFIRMED = "confirmed"
 APPT_COMPLETED = "completed"
 APPT_CANCELLED = "cancelled"
 APPT_EXPIRED = "expired"
+APPT_NO_SHOW = "no_show"
+ROLE_STAFF = "staff"
 
 SUMMARY_PREVISIT = "previsit"
 SUMMARY_POSTVISIT = "postvisit"
 SUMMARY_OK = "ok"
 SUMMARY_FALLBACK = "fallback"
 SUMMARY_ERROR = "error"
+
+APPROVAL_PENDING = "pending"
+APPROVAL_APPROVED = "approved"
 
 OUTBOX_PENDING = "pending"
 OUTBOX_SENT = "sent"
@@ -77,6 +83,13 @@ class User(Base):
     role: Mapped[str] = mapped_column(String(20), nullable=False, default=ROLE_PATIENT)
     full_name: Mapped[str] = mapped_column(String(200), nullable=False)
     phone: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    # Session control: bump token_version to revoke every issued JWT at once.
+    token_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    failed_logins: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    locked_until: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    language: Mapped[str] = mapped_column(String(10), nullable=False, default="en")
+    notify_channel: Mapped[str] = mapped_column(String(12), nullable=False, default="email")
     created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
 
     doctor_profile: Mapped["DoctorProfile | None"] = relationship(
@@ -98,6 +111,11 @@ class DoctorProfile(Base):
     bio: Mapped[str | None] = mapped_column(Text, nullable=True)
     slot_duration_min: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
     active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    # Printed on every prescription (a legal requirement for a valid Rx in India: NMC/state registration).
+    registration_no: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    qualifications: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    consultation_fee: Mapped[int] = mapped_column(Integer, default=0, nullable=False)  # minor units
+    teleconsult_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
 
     user: Mapped[User] = relationship(back_populates="doctor_profile")
@@ -208,6 +226,17 @@ class Appointment(Base):
     scheduled_start: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
     scheduled_end: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
+    # Who the visit is for (NULL = the account holder) and what kind of visit.
+    dependent_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    visit_type: Mapped[str] = mapped_column(String(16), nullable=False, default="in_person")
+    meeting_url: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    intake_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    checked_in_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    cancelled_by: Mapped[str | None] = mapped_column(String(12), nullable=True)  # patient|admin|clinic
+    late_cancel: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    follow_up_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    booked_by_staff_id: Mapped[int | None] = mapped_column(Integer, nullable=True)  # walk-in / phone booking
+
     symptoms: Mapped[str | None] = mapped_column(Text, nullable=True)
     doctor_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
@@ -248,6 +277,17 @@ class Summary(Base):
     data_json: Mapped[str | None] = mapped_column(Text, nullable=True)  # structured JSON
     status: Mapped[str] = mapped_column(String(12), nullable=False)  # ok | fallback | error
     latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Doctor-in-the-loop: post-visit drafts are "pending" until a doctor approves
+    # (optionally after editing). Pre-visit rows are "approved" (not applicable).
+    approval_status: Mapped[str] = mapped_column(String(10), nullable=False, default="approved")
+    approved_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    approved_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    edited_by_doctor: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Patient-language copy of an approved post-visit summary (English stays authoritative).
+    translation_lang: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    translation_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # sha256 of the sanitised input; lets us skip regeneration for unchanged text.
+    input_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
 
     appointment: Mapped[Appointment] = relationship(back_populates="summaries")
@@ -293,6 +333,7 @@ class MedicationReminder(Base):
     scheduled_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, nullable=False)
     status: Mapped[str] = mapped_column(String(12), nullable=False, default=REMINDER_PENDING)
     sent_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    acknowledged_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)  # patient tapped "taken"
 
     prescription: Mapped[Prescription] = relationship(back_populates="reminders")
 
@@ -314,6 +355,8 @@ class EmailOutbox(Base):
     body_html: Mapped[str | None] = mapped_column(Text, nullable=True)
     body_text: Mapped[str] = mapped_column(Text, nullable=False)
     kind: Mapped[str] = mapped_column(String(40), nullable=False)
+    # email | sms | whatsapp  (to_email carries the address OR phone number)
+    channel: Mapped[str] = mapped_column(String(12), nullable=False, default="email")
     status: Mapped[str] = mapped_column(String(12), nullable=False, default=OUTBOX_PENDING)
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     max_attempts: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
@@ -350,3 +393,326 @@ class GoogleCredential(Base):
     updated_at: Mapped[dt.datetime] = mapped_column(
         UTCDateTime, default=utcnow, onupdate=utcnow, nullable=False
     )
+
+
+# --------------------------------------------------------------------------
+# Patient health profile & dependents
+# --------------------------------------------------------------------------
+class PatientProfile(Base):
+    """Clinical context about a patient. Sent (minimised) to the pre-visit LLM and
+    shown to the doctor; makes allergy / condition checks possible."""
+
+    __tablename__ = "patient_profiles"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), unique=True, nullable=False
+    )
+    date_of_birth: Mapped[dt.date | None] = mapped_column(Date, nullable=True)
+    sex: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    blood_group: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    allergies: Mapped[str | None] = mapped_column(Text, nullable=True)
+    conditions: Mapped[str | None] = mapped_column(Text, nullable=True)
+    current_medications: Mapped[str | None] = mapped_column(Text, nullable=True)
+    emergency_contact_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    emergency_contact_phone: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    no_show_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Consent: the symptom text is sent to a third-party LLM only if the patient agreed.
+    ai_consent: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    ai_consent_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    # May other doctors (not only the treating one) see this patient's earlier visits?
+    share_history: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # {"morning": "08:00", "afternoon": "14:00", "evening": "18:00", "night": "21:00"}
+    dose_prefs_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        UTCDateTime, default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class Dependent(Base):
+    """A family member an account holder books for (child, parent...). Messages go
+    to the owner; the clinical context belongs to the dependent."""
+
+    __tablename__ = "dependents"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    owner_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    full_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    relation: Mapped[str] = mapped_column(String(40), nullable=False, default="other")
+    date_of_birth: Mapped[dt.date | None] = mapped_column(Date, nullable=True)
+    sex: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    allergies: Mapped[str | None] = mapped_column(Text, nullable=True)
+    conditions: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
+
+
+# --------------------------------------------------------------------------
+# Appointment event log (timeline + audit of state transitions)
+# --------------------------------------------------------------------------
+class AppointmentEvent(Base):
+    __tablename__ = "appointment_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    appointment_id: Mapped[int] = mapped_column(
+        ForeignKey("appointments.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    type: Mapped[str] = mapped_column(String(40), nullable=False)
+    actor_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    meta_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
+
+
+class AuditLog(Base):
+    """Who accessed / changed which clinical record. Append-only."""
+
+    __tablename__ = "audit_log"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    actor_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    actor_role: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    action: Mapped[str] = mapped_column(String(60), nullable=False)
+    resource: Mapped[str] = mapped_column(String(40), nullable=False)
+    resource_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    patient_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)  # e.g. "HOLD_MINUTES: 10 -> 15"
+    at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False, index=True)
+
+
+# --------------------------------------------------------------------------
+# Follow-up loop & waitlist
+# --------------------------------------------------------------------------
+FU_PENDING = "pending"
+FU_BOOKED = "booked"
+FU_DONE = "done"
+FU_CANCELLED = "cancelled"
+
+
+class FollowUp(Base):
+    """A follow-up the doctor asked for. Tracked until the patient books it."""
+
+    __tablename__ = "follow_ups"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    origin_appointment_id: Mapped[int] = mapped_column(
+        ForeignKey("appointments.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    patient_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    doctor_id: Mapped[int] = mapped_column(ForeignKey("doctor_profiles.id", ondelete="CASCADE"), nullable=False)
+    due_date: Mapped[dt.date] = mapped_column(Date, nullable=False)
+    reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    status: Mapped[str] = mapped_column(String(12), nullable=False, default=FU_PENDING)
+    booked_appointment_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reminders_sent: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_reminded_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
+    escalated_to_doctor: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
+
+    __table_args__ = (Index("ix_followup_status_due", "status", "due_date"),)
+
+
+WL_WAITING = "waiting"
+WL_OFFERED = "offered"
+WL_FULFILLED = "fulfilled"
+WL_CANCELLED = "cancelled"
+
+
+class WaitlistEntry(Base):
+    __tablename__ = "waitlist"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    patient_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    doctor_id: Mapped[int] = mapped_column(ForeignKey("doctor_profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    date_from: Mapped[dt.date] = mapped_column(Date, nullable=False)
+    date_to: Mapped[dt.date] = mapped_column(Date, nullable=False)
+    status: Mapped[str] = mapped_column(String(12), nullable=False, default=WL_WAITING)
+    offered_appointment_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
+
+
+# --------------------------------------------------------------------------
+# Documents & payments
+# --------------------------------------------------------------------------
+class PatientDocument(Base):
+    __tablename__ = "patient_documents"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    patient_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    appointment_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    content_type: Mapped[str] = mapped_column(String(100), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    storage_key: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
+
+
+PAY_CREATED = "created"
+PAY_PAID = "paid"
+PAY_FAILED = "failed"
+PAY_REFUNDED = "refunded"
+
+
+class Payment(Base):
+    __tablename__ = "payments"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    appointment_id: Mapped[int] = mapped_column(
+        ForeignKey("appointments.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    patient_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    amount: Mapped[int] = mapped_column(Integer, nullable=False)  # minor units (paise)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False, default="INR")
+    provider: Mapped[str] = mapped_column(String(20), nullable=False)
+    provider_order_id: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    provider_payment_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    status: Mapped[str] = mapped_column(String(12), nullable=False, default=PAY_CREATED)
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        UTCDateTime, default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+
+class DoctorBlock(Base):
+    """A partial-day absence (surgery, conference, emergency). Whole days use
+    ``DoctorLeave``; this blocks only ``start_time``-``end_time`` (clinic-local)."""
+
+    __tablename__ = "doctor_blocks"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    doctor_id: Mapped[int] = mapped_column(
+        ForeignKey("doctor_profiles.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    block_date: Mapped[dt.date] = mapped_column(Date, nullable=False)
+    start_time: Mapped[dt.time] = mapped_column(Time, nullable=False)
+    end_time: Mapped[dt.time] = mapped_column(Time, nullable=False)
+    reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("doctor_id", "block_date", "start_time", "end_time", name="uq_block_window"),
+    )
+
+
+# --------------------------------------------------------------------------
+# Runtime settings (admin-editable operational knobs; never secrets)
+# --------------------------------------------------------------------------
+class AppSetting(Base):
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(80), primary_key=True)
+    value_json: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        UTCDateTime, default=utcnow, onupdate=utcnow, nullable=False
+    )
+    updated_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+# --------------------------------------------------------------------------
+# Drug knowledge base (importable; a curated starter set is seeded)
+# --------------------------------------------------------------------------
+class Drug(Base):
+    __tablename__ = "drugs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    generic_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    # lower-cased, punctuation-free key used for lookups ("amoxicillin + clavulanic acid")
+    name_key: Mapped[str] = mapped_column(String(160), unique=True, nullable=False, index=True)
+    atc_code: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    classes_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")      # ["nsaid", ...]
+    forms_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")        # [{"form": "tablet", "strengths": ["500 mg"]}]
+    max_daily_mg: Mapped[int | None] = mapped_column(Integer, nullable=True)           # adult ceiling, single-ingredient only
+    schedule: Mapped[str | None] = mapped_column(String(8), nullable=True)             # OTC | H | H1 | X (India)
+    is_combination: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source: Mapped[str] = mapped_column(String(40), nullable=False, default="curated")
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    updated_at: Mapped[dt.datetime] = mapped_column(
+        UTCDateTime, default=utcnow, onupdate=utcnow, nullable=False
+    )
+
+    brands: Mapped[list["DrugBrand"]] = relationship(back_populates="drug", cascade="all, delete-orphan")
+
+
+class DrugBrand(Base):
+    __tablename__ = "drug_brands"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    drug_id: Mapped[int] = mapped_column(ForeignKey("drugs.id", ondelete="CASCADE"), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    name_key: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
+
+    drug: Mapped[Drug] = relationship(back_populates="brands")
+
+    __table_args__ = (UniqueConstraint("drug_id", "name_key", name="uq_brand_per_drug"),)
+
+
+class DrugInteraction(Base):
+    """A pair of drugs/classes that should not be combined casually. ``a_key`` and
+    ``b_key`` are a generic ``name_key`` or a class label."""
+
+    __tablename__ = "drug_interactions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    a_key: Mapped[str] = mapped_column(String(160), nullable=False, index=True)
+    b_key: Mapped[str] = mapped_column(String(160), nullable=False, index=True)
+    severity: Mapped[str] = mapped_column(String(16), nullable=False, default="major")  # contraindicated|major|moderate
+    message: Mapped[str] = mapped_column(Text, nullable=False)
+    source: Mapped[str] = mapped_column(String(40), nullable=False, default="curated")
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+    __table_args__ = (UniqueConstraint("a_key", "b_key", name="uq_interaction_pair"),)
+
+
+# --------------------------------------------------------------------------
+# Clinical coding (ICD-10) and vitals
+# --------------------------------------------------------------------------
+class IcdCode(Base):
+    __tablename__ = "icd_codes"
+
+    code: Mapped[str] = mapped_column(String(10), primary_key=True)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    chapter: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    source: Mapped[str] = mapped_column(String(40), nullable=False, default="curated")
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
+class Diagnosis(Base):
+    __tablename__ = "diagnoses"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    appointment_id: Mapped[int] = mapped_column(
+        ForeignKey("appointments.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    patient_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    code: Mapped[str] = mapped_column(String(10), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    is_primary: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    recorded_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
+
+
+class Vitals(Base):
+    __tablename__ = "vitals"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    appointment_id: Mapped[int] = mapped_column(
+        ForeignKey("appointments.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    patient_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    recorded_by_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source: Mapped[str] = mapped_column(String(10), nullable=False, default="clinic")  # clinic | patient
+    recorded_at: Mapped[dt.datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False, index=True)
+    bp_systolic: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    bp_diastolic: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pulse: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    temperature_c: Mapped[float | None] = mapped_column(Float, nullable=True)
+    spo2: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    resp_rate: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    weight_kg: Mapped[float | None] = mapped_column(Float, nullable=True)
+    height_cm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    glucose_mg_dl: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    notes: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    severity: Mapped[str] = mapped_column(String(10), nullable=False, default="normal")  # normal|abnormal|critical
+    flags_json: Mapped[str | None] = mapped_column(Text, nullable=True)

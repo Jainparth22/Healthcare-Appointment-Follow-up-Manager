@@ -50,6 +50,23 @@ celery_app.conf.beat_schedule = {
     "sweep-email-outbox": {"task": "email.sweep", "schedule": 120.0},
     "dispatch-medication-reminders": {"task": "reminders.medications", "schedule": 60.0},
     "dispatch-appointment-reminders": {"task": "reminders.appointments", "schedule": 300.0},
+    "extend-medication-reminders": {"task": "reminders.extend", "schedule": crontab(hour=3, minute=0)},
+    "dispatch-followups": {"task": "followups.dispatch", "schedule": crontab(minute=5)},
+    "nudge-pending-approvals": {"task": "summaries.nudge", "schedule": crontab(minute=20)},
     # Nightly rolling-window slot generation (clinic runs in UTC internally).
     "generate-slot-window": {"task": "slots.generate", "schedule": crontab(hour=2, minute=15)},
 }
+
+
+from celery.signals import task_prerun  # noqa: E402
+
+
+@task_prerun.connect
+def _refresh_runtime_settings(*_args, **_kwargs):
+    """Workers pick up admin setting changes without a restart."""
+    try:
+        from .services import runtime_settings
+
+        runtime_settings.maybe_refresh()
+    except Exception:  # noqa: BLE001 - never let a settings hiccup block a task
+        pass

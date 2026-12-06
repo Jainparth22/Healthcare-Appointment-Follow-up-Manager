@@ -19,6 +19,7 @@
       <a href="/patient" class="{{ 'active' if nav == 'overview' }}">⌂ Overview</a>
       <a href="/patient/doctors" class="{{ 'active' if nav == 'doctors' }}">👥 Find a doctor</a>
       <a href="/patient/appointments" class="{{ 'active' if nav == 'appointments' }}">🗓 My appointments</a>
+      <a href="/patient/profile" class="{{ 'active' if nav == 'profile' }}">🩺 Profile &amp; family</a>
       <a href="/patient/notifications" class="{{ 'active' if nav == 'notifications' }}">🔔 Notifications</a>
       <a href="/patient/calendar" class="{{ 'active' if nav == 'calendar' }}">📅 Google Calendar</a>
       {% endblock %}
@@ -40,5 +41,6 @@
 </div>
 <div id="toast" class="toast" hidden></div>
 <script src="{{ asset_url('app.js') }}" defer></script>
+<script src="{{ asset_url('features.js') }}" defer></script>
 </body>
 </html>

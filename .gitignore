@@ -42,3 +42,7 @@ Thumbs.db
 
 # ---- Claude Code local tooling (not project source) ----
 .claude/
+
+# ---- Runtime data ----
+backend/uploads/
+uploads/

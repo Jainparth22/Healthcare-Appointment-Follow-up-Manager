@@ -75,8 +75,39 @@ def _send_sendgrid(to_email: str, subject: str, text: str, html: str | None) -> 
         raise RuntimeError(f"SendGrid error {resp.status_code}")
 
 
-def send_message(to_email: str, subject: str, text: str, html: str | None = None) -> None:
-    """Send synchronously via the configured backend. Raises on failure."""
+def _send_twilio(to: str, text: str, *, whatsapp: bool) -> None:
+    """SMS / WhatsApp through Twilio's REST API (no SDK needed)."""
+    import httpx
+
+    sid, token = settings.TWILIO_ACCOUNT_SID, settings.TWILIO_AUTH_TOKEN
+    sender = settings.TWILIO_WHATSAPP_FROM if whatsapp else settings.TWILIO_FROM
+    if not (sid and token and sender):
+        raise RuntimeError("Twilio is not configured (TWILIO_ACCOUNT_SID/AUTH_TOKEN/FROM)")
+    prefix = "whatsapp:" if whatsapp else ""
+    resp = httpx.post(
+        f"https://api.twilio.com/2010-04-01/Accounts/{sid}/Messages.json",
+        auth=(sid, token),
+        data={"To": f"{prefix}{to}", "From": f"{prefix}{sender.removeprefix('whatsapp:')}", "Body": text[:1500]},
+        timeout=15,
+    )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"Twilio error {resp.status_code}: {resp.text[:200]}")
+
+
+def send_message(
+    to_email: str, subject: str, text: str, html: str | None = None, channel: str = "email"
+) -> None:
+    """Send synchronously via the configured backend. Raises on failure.
+
+    ``to_email`` carries the address for email and the E.164 phone number for
+    sms / whatsapp.
+    """
+    if channel in ("sms", "whatsapp"):
+        if settings.SMS_BACKEND.lower() == "twilio":
+            _send_twilio(to_email, f"{subject}\n{text}" if subject else text, whatsapp=channel == "whatsapp")
+        else:
+            print(f"\n===== {channel.upper()} -> {to_email} =====\n{subject}\n{text}\n=========================\n")
+        return
     backend = settings.EMAIL_BACKEND.lower()
     if backend == "smtp":
         _send_smtp(to_email, subject, text, html)
@@ -98,12 +129,16 @@ def enqueue_email(
     kind: str,
     dedupe_key: str,
     related_appointment_id: int | None = None,
+    channel: str = "email",
 ) -> int | None:
     """Persist an email to the outbox (idempotent on ``dedupe_key``).
 
     Returns the outbox id, or ``None`` if a message with this key already
     exists. Triggers the async send task; the periodic sweep is the backstop.
     """
+    if to_email.lower().endswith(".invalid"):  # walk-in / deleted accounts have no real address
+        logger.debug("skipping message to placeholder address %s", to_email)
+        return None
     db = SessionLocal()
     try:
         existing = db.scalar(select(EmailOutbox).where(EmailOutbox.dedupe_key == dedupe_key))
@@ -115,6 +150,7 @@ def enqueue_email(
             body_text=text,
             body_html=html,
             kind=kind,
+            channel=channel,
             status=OUTBOX_PENDING,
             max_attempts=settings.EMAIL_MAX_ATTEMPTS,
             related_appointment_id=related_appointment_id,
@@ -152,7 +188,7 @@ def deliver_outbox(outbox_id: int) -> str:
         if row is None or row.status in (OUTBOX_SENT, OUTBOX_DEAD):
             return row.status if row else "missing"
         try:
-            send_message(row.to_email, row.subject, row.body_text, row.body_html)
+            send_message(row.to_email, row.subject, row.body_text, row.body_html, row.channel or "email")
             row.status = OUTBOX_SENT
             row.sent_at = utcnow()
             db.commit()

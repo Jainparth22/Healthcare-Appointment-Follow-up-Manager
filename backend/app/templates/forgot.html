@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block page %}forgot{% endblock %}
+{% block content %}
+<div class="auth-wrap">
+  <div class="card auth-card">
+    <h1 class="gradient-text">Forgot password</h1>
+    <p class="muted">Enter your email and we will send a link that is valid for 30 minutes.</p>
+    <form id="forgot-form" class="stack">
+      <label>Email<input type="email" name="email" autocomplete="email" required></label>
+      <button class="btn" type="submit">Send reset link</button>
+    </form>
+    <div id="forgot-msg" class="alert success hidden"></div>
+    <p><a href="/login">Back to log in</a></p>
+  </div>
+</div>
+{% endblock %}

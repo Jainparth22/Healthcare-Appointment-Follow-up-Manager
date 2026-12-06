@@ -22,7 +22,9 @@ from .models import (
     ROLE_ADMIN,
     ROLE_DOCTOR,
     ROLE_PATIENT,
+    ROLE_STAFF,
     DoctorProfile,
+    PatientProfile,
     DoctorWorkingHours,
     User,
 )
@@ -37,6 +39,8 @@ DOCTOR_EMAIL = "dr.rao@clinic.test"
 DOCTOR_PASSWORD = "doctor12345"
 PATIENT_EMAIL = "patient@clinic.test"
 PATIENT_PASSWORD = "patient12345"
+STAFF_EMAIL = "desk@clinic.test"
+STAFF_PASSWORD = "desk12345"
 
 # Mon–Fri 09:00–17:00 in the clinic timezone.
 WEEKDAY_HOURS = [
@@ -71,6 +75,13 @@ def seed() -> None:
         )
         logger.info("admin %s (%s)", admin.email, "created" if created else "exists")
 
+        # Demo doctor / patient / front-desk accounts have publicly documented passwords:
+        # never create them on a production deployment (deploy configs run this on every start).
+        if settings.ENV.lower() in ("production", "prod"):
+            logger.warning("ENV=production: only the admin account was ensured; demo accounts skipped")
+            print("\nProduction seed: admin ensured; demo doctor/patient/staff accounts were NOT created.\n")
+            return
+
         # ---- Sample doctor + profile + working hours ----
         doc_user, created = _get_or_create_user(
             db,
@@ -87,6 +98,10 @@ def seed() -> None:
                 specialisation="Cardiology",
                 bio="Consultant cardiologist. Special interest in preventive heart care.",
                 slot_duration_min=30,
+                registration_no="DEMO-REG-0001",
+                qualifications="MBBS, MD (Cardiology)",
+                consultation_fee=50000,  # Rs 500 (shown; only charged when PAYMENTS_ENABLED=true)
+                teleconsult_enabled=True,
                 active=True,
             )
             db.add(profile)
@@ -119,6 +134,24 @@ def seed() -> None:
         )
         logger.info("patient %s (%s)", patient.email, "created" if created else "exists")
 
+        # Health context so the pre-visit summary and the doctor brief have something real to show.
+        if db.scalar(select(PatientProfile.id).where(PatientProfile.user_id == patient.id)) is None:
+            db.add(
+                PatientProfile(
+                    user_id=patient.id, date_of_birth=dt.date(1988, 4, 12), sex="male", blood_group="B+",
+                    allergies="Penicillin", conditions="Mild hypertension",
+                    ai_consent=True,  # demo patient has opted in to AI summaries
+                    emergency_contact_name="Neha Sharma", emergency_contact_phone="+91-99999-00003",
+                )
+            )
+            db.commit()
+
+        # ---- Front-desk account ----
+        staff, created = _get_or_create_user(
+            db, email=STAFF_EMAIL, password=STAFF_PASSWORD, full_name="Front Desk", role=ROLE_STAFF
+        )
+        logger.info("staff %s (%s)", staff.email, "created" if created else "exists")
+
         # ---- Materialise the bookable slot window ----
         booking.regenerate_future_free_slots(db, profile.id)
         logger.info("slot window generated for doctor %s", profile.id)
@@ -131,6 +164,7 @@ def seed() -> None:
         f"  Admin   : {settings.SEED_ADMIN_EMAIL} / {settings.SEED_ADMIN_PASSWORD}\n"
         f"  Doctor  : {DOCTOR_EMAIL} / {DOCTOR_PASSWORD}\n"
         f"  Patient : {PATIENT_EMAIL} / {PATIENT_PASSWORD}\n"
+        f"  Staff   : {STAFF_EMAIL} / {STAFF_PASSWORD}\n"
     )
 
 

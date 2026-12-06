@@ -75,13 +75,22 @@ def parse_frequency(text: str | None) -> tuple[list[dt.time], bool]:
         n = max(1, min(24, int(m.group(1))))
         return _interval_times(n), True
 
-    if any(k in t for k in ("four times", "4 times", "4x", "qid")):
+    # Whole-word matches only: a bare substring test made "od" fire inside
+    # "food"/"mod" and "bd" inside unrelated words.
+    def has(*words: str) -> bool:
+        return any(re.search(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", t) for w in words)
+
+    if has("four times", "4 times", "4x", "qid", "qds"):
         return _DOSE_TIMES[4], True
-    if any(k in t for k in ("three times", "thrice", "3 times", "3x", "tid", "tds")):
+    if has("three times", "thrice", "3 times", "3x", "tid", "tds"):
         return _DOSE_TIMES[3], True
-    if any(k in t for k in ("twice", "two times", "2 times", "2x", "bid", "bd")):
+    if has("twice", "two times", "2 times", "2x", "bid", "bd"):
         return _DOSE_TIMES[2], True
-    if any(k in t for k in ("once", "one time", "1 time", "1x", "daily", "od", "qd", "every day")):
+    if has("at night", "bedtime", "nightly", "hs", "nocte", "every night"):
+        return [dt.time(21, 0)], True
+    if has("in the morning", "every morning", "morning", "mane"):
+        return [dt.time(9, 0)], True
+    if has("once", "one time", "1 time", "1x", "daily", "od", "qd", "every day", "once a day"):
         return _DOSE_TIMES[1], True
 
     # Unparseable — safe default, flagged.
@@ -94,28 +103,71 @@ def times_per_day(text: str | None) -> int:
     return len(times)
 
 
-def generate_reminders(db: Session, prescription: Prescription) -> int:
-    """Materialise reminder rows for a prescription. Returns count created."""
+SLOT_NAMES = ("morning", "afternoon", "evening", "night")
+
+
+def _slot_of(t: dt.time) -> str:
+    h = t.hour
+    return "morning" if h < 11 else "afternoon" if h < 16 else "evening" if h < 19 else "night"
+
+
+def apply_dose_prefs(times: list[dt.time], prefs: dict[str, str] | None) -> list[dt.time]:
+    """Shift the clinic-default dose times onto the patient's own routine
+    (e.g. "morning": "06:30" for a night-shift worker). Only applied when every
+    default time maps to a distinct part of the day; interval schedules
+    ("every 6 hours") keep their clinical spacing."""
+    if not prefs or not times:
+        return times
+    slots = [_slot_of(t) for t in times]
+    if len(set(slots)) != len(slots):
+        return times
+    out: list[dt.time] = []
+    for t, sl in zip(times, slots):
+        raw = prefs.get(sl)
+        try:
+            h, m = (int(x) for x in raw.split(":")) if raw else (t.hour, t.minute)
+            out.append(dt.time(h, m))
+        except (ValueError, AttributeError):
+            out.append(t)
+    return sorted(out)
+
+
+def generate_reminders(db: Session, prescription: Prescription, *, commit: bool = True) -> int:
+    """Materialise reminder rows for a prescription. Returns count created.
+
+    ``commit=False`` only flushes, so visit completion can be one transaction."""
     times, _ok = parse_frequency(prescription.frequency)
     if not times:  # PRN — nothing scheduled
         return 0
+    from ..models import PatientProfile
+
+    prof = db.scalar(select(PatientProfile).where(PatientProfile.user_id == prescription.patient_id))
+    if prof is not None and prof.dose_prefs_json:
+        import json as _json
+
+        try:
+            times = apply_dose_prefs(times, _json.loads(prof.dose_prefs_json))
+        except ValueError:
+            pass
 
     tz = ZoneInfo(settings.CLINIC_TZ)
     now = utcnow()
-    horizon = min(prescription.duration_days, REMINDER_HORIZON_DAYS)
-    if prescription.duration_days > REMINDER_HORIZON_DAYS:
-        logger.info(
-            "prescription %s spans %s days; capping reminder generation at %s",
-            prescription.id, prescription.duration_days, REMINDER_HORIZON_DAYS,
-        )
+    # Rolling window: [max(start, today), +30 days), bounded by the course end.
+    # Re-running (the daily extend task) therefore materialises the next stretch of
+    # a long course instead of stopping at 30 days from the start date.
+    today = now.astimezone(tz).date()
+    course_end = prescription.start_date + dt.timedelta(days=prescription.duration_days)
+    first = max(prescription.start_date, today)
+    last = min(course_end, first + dt.timedelta(days=REMINDER_HORIZON_DAYS))
 
     candidates: list[dt.datetime] = []
-    for day in range(horizon):
-        d = prescription.start_date + dt.timedelta(days=day)
+    d = first
+    while d < last:
         for tm in times:
             when = dt.datetime.combine(d, tm, tzinfo=tz).astimezone(UTC)
             if when > now:
                 candidates.append(when)
+        d += dt.timedelta(days=1)
 
     if not candidates:
         return 0
@@ -141,6 +193,9 @@ def generate_reminders(db: Session, prescription: Prescription) -> int:
         )
         created += 1
 
+    if not commit:
+        db.flush()
+        return created
     try:
         db.commit()
     except IntegrityError:  # concurrent generation raced us — safe to ignore

@@ -75,6 +75,10 @@ class DoctorCreateIn(BaseModel):
     bio: Optional[str] = None
     slot_duration_min: int = Field(default=30, ge=5, le=240)
     phone: Optional[str] = Field(default=None, max_length=40)
+    consultation_fee: int = Field(default=0, ge=0, le=10_000_000, description="minor units (paise)")
+    teleconsult_enabled: bool = False
+    registration_no: Optional[str] = Field(default=None, max_length=60)
+    qualifications: Optional[str] = Field(default=None, max_length=200)
     working_hours: list[WorkingHourIn] = Field(default_factory=list)
 
 
@@ -83,6 +87,10 @@ class DoctorUpdateIn(BaseModel):
     specialisation: Optional[str] = Field(default=None, max_length=120)
     bio: Optional[str] = None
     slot_duration_min: Optional[int] = Field(default=None, ge=5, le=240)
+    consultation_fee: Optional[int] = Field(default=None, ge=0, le=10_000_000)
+    teleconsult_enabled: Optional[bool] = None
+    registration_no: Optional[str] = Field(default=None, max_length=60)
+    qualifications: Optional[str] = Field(default=None, max_length=200)
     active: Optional[bool] = None
 
 
@@ -94,6 +102,10 @@ class DoctorOut(BaseModel):
     bio: Optional[str] = None
     slot_duration_min: int
     active: bool
+    consultation_fee: int = 0
+    teleconsult_enabled: bool = False
+    registration_no: Optional[str] = None
+    qualifications: Optional[str] = None
 
 
 class LeaveIn(BaseModel):
@@ -115,10 +127,24 @@ class SlotOut(BaseModel):
 # --------------------------------------------------------------------------
 class HoldIn(BaseModel):
     slot_id: int
+    dependent_id: Optional[int] = None
+    visit_type: Literal["in_person", "teleconsult"] = "in_person"
+    follow_up_id: Optional[int] = None
+
+
+class IntakeIn(BaseModel):
+    """Optional structured intake that turns a free-text blob into usable context."""
+    duration_days: Optional[int] = Field(default=None, ge=0, le=3650)
+    severity: Optional[int] = Field(default=None, ge=1, le=10)
+    current_medications: Optional[str] = Field(default=None, max_length=500)
+    allergies: Optional[str] = Field(default=None, max_length=500)
+    pregnant: Optional[bool] = None
+    worsening: Optional[bool] = None
 
 
 class SymptomsIn(BaseModel):
     symptoms: str = Field(min_length=1, max_length=4000)
+    intake: Optional[IntakeIn] = None
 
 
 class AppointmentOut(BaseModel):
@@ -143,11 +169,25 @@ class RescheduleIn(BaseModel):
 UrgencyLevel = Literal["Low", "Medium", "High"]
 
 
+AI_DISCLAIMER = (
+    "AI-generated from the information provided. It is not a diagnosis or medical "
+    "advice. In an emergency call your local emergency number immediately."
+)
+
+
 class PreVisitSummary(BaseModel):
-    """Structured pre-visit summary — the LLM is constrained to this shape."""
+    """Structured pre-visit summary — the LLM is constrained to this shape.
+
+    ``urgency_level`` is always the *reconciled* value (max of the LLM's opinion
+    and the deterministic red-flag rules); the fields after the three spec
+    fields are additive/optional so older stored rows still validate.
+    """
     urgency_level: UrgencyLevel
     chief_complaint: str
     suggested_questions: list[str] = Field(min_length=1)
+    red_flags: list[str] = Field(default_factory=list)
+    urgency_reason: Optional[str] = None
+    escalated: bool = False  # True when the rules raised the LLM's urgency
 
     @field_validator("suggested_questions")
     @classmethod
@@ -159,10 +199,21 @@ class PreVisitSummary(BaseModel):
         return cleaned[:3]
 
 
+class PostVisitDraft(BaseModel):
+    """What the LLM is allowed to write. Medications are deliberately absent:
+    the schedule is rendered from the doctor's structured prescriptions."""
+    summary_text: str
+    follow_up_steps: list[str] = Field(default_factory=list)
+    warning_signs: list[str] = Field(default_factory=list)
+
+
 class PostVisitSummary(BaseModel):
     summary_text: str
     medication_schedule: list[str] = Field(default_factory=list)
     follow_up_steps: list[str] = Field(default_factory=list)
+    warning_signs: list[str] = Field(default_factory=list)
+    disclaimer: str = AI_DISCLAIMER
+    validation_issues: list[str] = Field(default_factory=list)
 
 
 # --------------------------------------------------------------------------
@@ -176,9 +227,90 @@ class PrescriptionIn(BaseModel):
     instructions: Optional[str] = None
 
 
+class DiagnosisIn(BaseModel):
+    code: str = Field(min_length=3, max_length=10)
+    title: Optional[str] = Field(default=None, max_length=255)
+    primary: bool = False
+
+
 class CompleteVisitIn(BaseModel):
     doctor_notes: str = Field(min_length=1, max_length=8000)
     prescriptions: list[PrescriptionIn] = Field(default_factory=list)
+    diagnoses: list[DiagnosisIn] = Field(default_factory=list, max_length=10)
+    # Ask for a follow-up visit N days from today (tracked + reminded until booked).
+    follow_up_days: Optional[int] = Field(default=None, ge=1, le=365)
+    follow_up_reason: Optional[str] = Field(default=None, max_length=255)
+    # The prescribing safety check can block (allergy / dangerous interaction). The
+    # doctor may override, but must say why; the override is audited.
+    acknowledge_warnings: bool = False
+    override_reason: Optional[str] = Field(default=None, max_length=500)
+
+
+class PrescriptionCheckIn(BaseModel):
+    prescriptions: list[PrescriptionIn] = Field(default_factory=list)
+
+
+class SummaryEditIn(BaseModel):
+    """Doctor edits applied when approving an AI draft (all optional)."""
+    summary_text: Optional[str] = Field(default=None, min_length=1, max_length=4000)
+    follow_up_steps: Optional[list[str]] = None
+    warning_signs: Optional[list[str]] = None
+
+
+class AmendNotesIn(BaseModel):
+    doctor_notes: str = Field(min_length=1, max_length=8000)
+
+
+# --------------------------------------------------------------------------
+# Profile / dependents / waitlist
+# --------------------------------------------------------------------------
+class ProfileIn(BaseModel):
+    date_of_birth: Optional[dt.date] = None
+    sex: Optional[str] = Field(default=None, max_length=20)
+    blood_group: Optional[str] = Field(default=None, max_length=5)
+    allergies: Optional[str] = Field(default=None, max_length=1000)
+    conditions: Optional[str] = Field(default=None, max_length=1000)
+    current_medications: Optional[str] = Field(default=None, max_length=1000)
+    emergency_contact_name: Optional[str] = Field(default=None, max_length=200)
+    emergency_contact_phone: Optional[str] = Field(default=None, max_length=40)
+    # account-level preferences
+    phone: Optional[str] = Field(default=None, max_length=40)
+    language: Optional[Literal["en", "hi", "mr", "ta", "te", "bn", "gu", "kn", "ml", "pa"]] = None
+    notify_channel: Optional[Literal["email", "sms", "whatsapp"]] = None
+    ai_consent: Optional[bool] = None
+    share_history: Optional[bool] = None
+    # your own daily routine for medicine reminders, HH:MM per part of the day
+    dose_prefs: Optional[dict[Literal["morning", "afternoon", "evening", "night"], str]] = None
+
+    @field_validator("dose_prefs")
+    @classmethod
+    def _valid_times(cls, v):
+        import re as _re
+
+        for k, t in (v or {}).items():
+            if not _re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", t or ""):
+                raise ValueError(f"{k}: use HH:MM (24-hour)")
+        return v
+
+
+class DeleteAccountIn(BaseModel):
+    password: str
+    confirm: Literal["DELETE"]
+
+
+class DependentIn(BaseModel):
+    full_name: str = Field(min_length=1, max_length=200)
+    relation: str = Field(default="other", max_length=40)
+    date_of_birth: Optional[dt.date] = None
+    sex: Optional[str] = Field(default=None, max_length=20)
+    allergies: Optional[str] = Field(default=None, max_length=1000)
+    conditions: Optional[str] = Field(default=None, max_length=1000)
+
+
+class WaitlistIn(BaseModel):
+    doctor_id: int
+    date_from: dt.date
+    date_to: dt.date
 
 
 # --------------------------------------------------------------------------

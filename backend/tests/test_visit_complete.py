@@ -22,7 +22,7 @@ from app.models import (
 
 
 def _confirmed_appointment(db, doctor, patient):
-    when = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)).replace(microsecond=0)
+    when = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=10)).replace(microsecond=0)
     slot = Slot(
         doctor_id=doctor.id, start_time=when,
         end_time=when + dt.timedelta(minutes=30), status=SLOT_BOOKED,

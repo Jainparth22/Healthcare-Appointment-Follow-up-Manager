@@ -120,7 +120,7 @@ function initLogin() {
 function doctorCard(d) {
   return `<div class="item">
     <div class="row space-between">
-      <div><h4>${esc(d.full_name)}</h4><div class="meta">${esc(d.specialisation)}</div></div>
+      <div><h4>${esc(d.full_name)}</h4><div class="meta">${esc(d.specialisation)}${d.consultation_fee ? " · ₹" + (d.consultation_fee / 100).toFixed(0) : ""}${d.teleconsult_enabled ? " · video available" : ""}</div></div>
       <a class="btn" href="/patient/book/${d.id}">Book</a>
     </div>
     ${d.bio ? `<div class="body muted">${esc(d.bio)}</div>` : ""}
@@ -172,6 +172,7 @@ function apptCard(a) {
     });
     parts.push(`</div>`);
   }
+  if (window.apptExtrasHtml) parts.push(window.apptExtrasHtml(a));
   if (["holding", "confirmed"].includes(a.status)) {
     parts.push(`<div style="margin-top:10px" class="row">
       <button class="btn-ghost btn-danger cancel-appt" data-id="${a.id}" type="button">Cancel</button>
@@ -220,6 +221,7 @@ async function loadAppointments() {
     card.querySelector(".post-full").classList.add("hidden");
     card.querySelector(".post-short").classList.remove("hidden");
   }));
+  if (window.wireApptExtras) window.wireApptExtras(list);
   list.querySelectorAll(".reschedule-toggle").forEach(b => (b.onclick = () => {
     const panel = document.getElementById("resched-" + b.dataset.id);
     if (panel) panel.classList.toggle("hidden");
@@ -307,7 +309,8 @@ async function loadSlots() {
   const r = await api("GET", `/api/doctors/${bookState.doctorId}/slots?date=${date}`);
   if (!r.ok) { list.innerHTML = `<p class="alert error">${esc(errText(r))}</p>`; return; }
   list.innerHTML = "";
-  if (!r.data.length) { empty.classList.remove("hidden"); return; }
+  if (!r.data.length) { empty.classList.remove("hidden"); if (window.onNoSlots) window.onNoSlots(bookState); return; }
+  if (window.onSlotsFound) window.onSlotsFound();
   r.data.forEach(s => {
     const b = document.createElement("button");
     b.type = "button"; b.className = "slot"; b.textContent = fmtTime(s.start_time);
@@ -319,7 +322,8 @@ async function loadSlots() {
 async function holdSlot(slot, btn) {
   document.querySelectorAll(".slot").forEach(s => s.classList.remove("selected"));
   btn.classList.add("selected");
-  const r = await api("POST", "/api/appointments/hold", { body: { slot_id: slot.id }, idempotencyKey: uuid() });
+  const extras = window.bookExtras ? window.bookExtras() : {};
+  const r = await api("POST", "/api/appointments/hold", { body: { slot_id: slot.id, ...extras }, idempotencyKey: uuid() });
   if (!r.ok) {
     toast(errText(r), "error");
     loadSlots();  // refresh — someone likely took it
@@ -345,7 +349,8 @@ async function submitSymptoms() {
   if (!val) return toast("Please describe your symptoms", "error");
   const btn = document.getElementById("submit-symptoms");
   btn.disabled = true; btn.textContent = "Analysing…";
-  const r = await api("POST", `/api/appointments/${bookState.appointmentId}/symptoms`, { body: { symptoms: val } });
+  const intake = window.bookIntake ? window.bookIntake() : undefined;
+  const r = await api("POST", `/api/appointments/${bookState.appointmentId}/symptoms`, { body: { symptoms: val, intake } });
   btn.disabled = false; btn.textContent = "Analyse & preview";
   if (!r.ok) return toast(errText(r), "error");
   const pv = r.data.previsit;
@@ -355,6 +360,14 @@ async function submitSymptoms() {
     <p><strong>Chief complaint:</strong> ${esc(pv.chief_complaint)}</p>
     <strong>Questions to ask your doctor</strong>
     <ul class="tight">${pv.suggested_questions.map(q => `<li>${esc(q)}</li>`).join("")}</ul>`;
+  const em = document.getElementById("previsit-emergency");
+  if (em) {
+    em.classList.toggle("hidden", !r.data.emergency);
+    em.textContent = r.data.emergency
+      ? "Your symptoms can be an emergency. Please call your local emergency number or go to the nearest emergency department now. You can still keep this booking, but do not wait for it." : "";
+  }
+  const dis = document.getElementById("previsit-disclaimer");
+  if (dis) dis.textContent = r.data.disclaimer || "";
   document.getElementById("step-previsit").classList.remove("hidden");
 }
 
@@ -363,6 +376,9 @@ async function confirmAppointment() {
   btn.disabled = true; btn.textContent = "Confirming…";
   const r = await api("POST", `/api/appointments/${bookState.appointmentId}/confirm`, { idempotencyKey: bookState.confirmKey });
   btn.disabled = false; btn.textContent = "Confirm appointment";
+  if (r.status === 402 && window.startPayment) {  // a fee applies: pay, then confirm again
+    return window.startPayment(bookState, confirmAppointment);
+  }
   if (!r.ok) {
     toast(errText(r), "error");
     if (r.status === 409) {  // hold expired / slot lost — restart
@@ -391,13 +407,14 @@ function initBook() {
   document.getElementById("confirm-btn").onclick = confirmAppointment;
   loadDoctorHeader();
   loadSlots();
+  if (window.initBookExtras) window.initBookExtras(bookState);
 }
 
 // ---------------------------------------------------------------- DOCTOR schedule
 function prescRowHtml() {
   return `<div class="presc-row">
-    <label>Medication<input name="medication_name" placeholder="e.g. Amoxicillin"></label>
-    <label>Dosage<input name="dosage" placeholder="500 mg"></label>
+    <label>Medication<input name="medication_name" class="med-input" list="drug-list" autocomplete="off" placeholder="generic or brand, e.g. Dolo"></label>
+    <label>Dosage<input name="dosage" class="dose-input" placeholder="500 mg"></label>
     <label>Frequency<input name="frequency" placeholder="twice daily / 1-0-1"></label>
     <label>Days<input type="number" name="duration_days" value="5" min="1" max="365"></label>
     <button class="btn-ghost remove-presc" type="button">&times;</button>
@@ -416,6 +433,15 @@ function scheduleCard(a) {
     ? `<strong>Suggested questions</strong><ul class="tight">${a.suggested_questions.map(q => `<li>${esc(q)}</li>`).join("")}</ul>` : "";
   const completeBtn = a.status === "confirmed"
     ? `<button class="btn complete-toggle" data-id="${apptId}" type="button">Complete visit</button>` : "";
+  const flags = (a.red_flags || []).length
+    ? `<p class="alert error" style="padding:6px 10px">Red flags: ${a.red_flags.map(esc).join(", ")}</p>` : "";
+  const tele = a.visit_type === "teleconsult" && a.meeting_url
+    ? ` <a class="btn-ghost" href="${esc(a.meeting_url)}" target="_blank" rel="noopener">Join video</a>` : "";
+  const desk = a.status === "confirmed"
+    ? ` <button class="btn-ghost brief-btn" data-id="${apptId}" type="button">Brief</button>
+        <button class="btn-ghost vitals-btn" data-id="${apptId}" type="button">Vitals${a.vitals_severity && a.vitals_severity !== "normal" ? ` <span class="badge ${a.vitals_severity === "critical" ? "cancelled" : "holding"}">${esc(a.vitals_severity)}</span>` : ""}</button>
+        <button class="btn-ghost checkin-btn" data-id="${apptId}" type="button" ${a.checked_in ? "disabled" : ""}>${a.checked_in ? "Checked in" : "Check in"}</button>
+        <button class="btn-ghost btn-danger noshow-btn" data-id="${apptId}" type="button">No-show</button>` : "";
   return `<div class="item" data-appt="${apptId}">
     <div class="row space-between">
       <div><h4>${esc(a.patient_name)}</h4><div class="meta">${fmtDateTime(a.scheduled_start)}</div></div>
@@ -424,9 +450,12 @@ function scheduleCard(a) {
     <div class="body">
       ${a.chief_complaint ? `<p><strong>Chief complaint:</strong> ${esc(a.chief_complaint)}</p>` : ""}
       ${a.symptoms ? `<p class="muted">${esc(a.symptoms)}</p>` : ""}
+      ${flags}
       ${questions}
     </div>
-    <div style="margin-top:10px">${completeBtn}</div>
+    <div style="margin-top:10px" class="row">${completeBtn}${desk}${tele}</div>
+    <div class="brief-panel hidden"></div>
+    <div class="vitals-panel hidden"></div>
     <div class="complete-panel hidden"></div>
   </div>`;
 }
@@ -434,14 +463,22 @@ function scheduleCard(a) {
 function completeForm(id) {
   return `<hr style="border:none;border-top:1px solid var(--line);margin:12px 0">
     <label>Doctor notes<textarea name="doctor_notes" rows="4" placeholder="Assessment, diagnosis, advice…"></textarea></label>
+    <button class="btn-ghost draft-notes" type="button">Tidy my shorthand with AI</button>
+    <h4>Diagnosis <small class="muted">(ICD-10)</small></h4>
+    <div class="dx-box"><input class="dx-q" autocomplete="off" placeholder="Search by code or name, e.g. J06 or hypertension">
+      <div class="dx-results list"></div><div class="dx-chosen row" style="gap:6px;flex-wrap:wrap;margin-top:6px"></div></div>
     <h4>Prescriptions</h4>
     <div class="presc-rows">${prescRowHtml()}</div>
     <button class="btn-ghost add-presc" type="button">+ Add medication</button>
+    <div class="grid-2" style="margin-top:10px">
+      <label>Follow-up in (days)<input type="number" name="follow_up_days" min="1" max="365" placeholder="none"></label>
+      <label>Reason<input name="follow_up_reason" maxlength="255" placeholder="e.g. recheck chest"></label>
+    </div>
     <div style="margin-top:12px"><button class="btn submit-complete" data-id="${id}" type="button">Save &amp; generate summary</button></div>
     <div class="complete-result"></div>`;
 }
 
-async function submitComplete(panel, id) {
+async function submitComplete(panel, id, override) {
   // Guard: a missing/renamed API key would send "undefined" into an int path
   // param and surface as an opaque 422 from the server. Fail clearly instead.
   if (!/^\d+$/.test(String(id))) {
@@ -462,15 +499,26 @@ async function submitComplete(panel, id) {
   });
   const btn = panel.querySelector(".submit-complete");
   btn.disabled = true; btn.textContent = "Saving…";
-  const r = await api("POST", `/api/visits/appointments/${id}/complete`, { body: { doctor_notes: notes, prescriptions } });
+  const fud = parseInt(panel.querySelector('[name="follow_up_days"]').value, 10);
+  const body = { doctor_notes: notes, prescriptions };
+  if (fud > 0) { body.follow_up_days = fud; body.follow_up_reason = panel.querySelector('[name="follow_up_reason"]').value.trim() || null; }
+  if (override) { body.acknowledge_warnings = true; body.override_reason = override; }
+  if (window.collectDiagnoses) { const dx = window.collectDiagnoses(panel); if (dx.length) body.diagnoses = dx; }
+  const r = await api("POST", `/api/visits/appointments/${id}/complete`, { body });
   btn.disabled = false; btn.textContent = "Save & generate summary";
+  if (r.status === 409 && r.data && r.data.findings && window.showSafetyFindings) {
+    return window.showSafetyFindings(panel, id, r.data.findings, reason => submitComplete(panel, id, reason));
+  }
   if (!r.ok) return toast(errText(r), "error");
   const pv = r.data.postvisit;
   const reminders = r.data.prescriptions.reduce((n, p) => n + (p.reminders_scheduled || 0), 0);
+  const warn = (r.data.frequency_warnings || []).map(w => `<div class="alert error">${esc(w)}</div>`).join("");
   panel.querySelector(".complete-result").innerHTML = `
-    <div class="alert success">Visit completed (${r.data.source === "ok" ? "AI summary" : "offline fallback"}).
-      ${reminders} medication reminder(s) scheduled. Patient notified.</div>
-    <strong>Patient-friendly summary</strong><p>${esc(pv.summary_text)}</p>`;
+    <div class="alert success">Visit completed (${r.data.source === "ok" ? "AI draft" : "offline fallback draft"}).
+      ${reminders} medication reminder(s) scheduled.${r.data.follow_up ? " Follow-up tracked." : ""}</div>
+    ${warn}
+    <div id="approve-slot-${id}"></div>`;
+  if (window.renderApproval) window.renderApproval(panel.querySelector(`#approve-slot-${id}`), { appointment_id: id, postvisit: pv, source: r.data.source, approval_status: r.data.approval_status }, loadSchedule);
   panel.querySelector(".submit-complete").disabled = true;
   toast("Visit completed", "success");
 }
@@ -482,6 +530,7 @@ async function loadSchedule() {
   if (!r.ok) { box.innerHTML = `<p class="alert error">${esc(errText(r))}</p>`; return; }
   if (!r.data.length) { box.innerHTML = '<p class="muted">No holding or confirmed visits.</p>'; return; }
   box.innerHTML = r.data.map(scheduleCard).join("");
+  if (window.wireScheduleExtras) window.wireScheduleExtras(box);
   box.querySelectorAll(".complete-toggle").forEach(btn => (btn.onclick = () => {
     const item = btn.closest(".item");
     const panel = item.querySelector(".complete-panel");
@@ -500,6 +549,18 @@ function wireCompletePanel(panel, id) {
   };
   panel.querySelectorAll(".remove-presc").forEach(b => (b.onclick = () => b.closest(".presc-row").remove()));
   panel.querySelector(".submit-complete").onclick = () => submitComplete(panel, id);
+  if (window.wireCompleteExtras) window.wireCompleteExtras(panel);
+  const dn = panel.querySelector(".draft-notes");
+  if (dn) dn.onclick = async () => {
+    const ta = panel.querySelector('[name="doctor_notes"]');
+    if (!ta.value.trim()) return toast("Type your shorthand first", "error");
+    dn.disabled = true;
+    const r = await api("POST", "/api/ai/draft-notes", { body: { shorthand: ta.value } });
+    dn.disabled = false;
+    if (!r.ok) return toast(errText(r), "error");
+    ta.value = r.data.draft;
+    toast(r.data.source === "ok" ? "Drafted - please review before saving" : "AI unavailable; kept your text", r.data.source === "ok" ? "success" : "");
+  };
 }
 
 function initDoctor() {
@@ -507,6 +568,7 @@ function initDoctor() {
   loadSchedule();
   flashQueryStatus();
   initGoogle();
+  if (window.initDoctorExtras) window.initDoctorExtras(loadSchedule);
 }
 
 // ---------------------------------------------------------------- ADMIN
@@ -540,6 +602,10 @@ async function createDoctor(e) {
     bio: f.bio.value.trim() || null,
     slot_duration_min: parseInt(f.slot_duration_min.value, 10) || 30,
     phone: f.phone.value.trim() || null,
+    registration_no: f.registration_no.value.trim() || null,
+    qualifications: f.qualifications.value.trim() || null,
+    consultation_fee: Math.round((parseFloat(f.consultation_fee.value) || 0) * 100),
+    teleconsult_enabled: f.teleconsult_enabled.checked,
     working_hours: collectWorkingHours(f),
   };
   const r = await api("POST", "/api/admin/doctors", { body: payload });
@@ -676,6 +742,7 @@ function initAdmin() {
   loadAdminAppointments();
   loadAdminDoctors();
   loadOutbox();
+  if (window.initAdminExtras) window.initAdminExtras();
 }
 
 // ---------------------------------------------------------------- PATIENT APP (sidebar pages)
@@ -717,6 +784,7 @@ function initPDoctors() {
   document.getElementById("doc-search-btn").onclick = searchDoctors;
   document.getElementById("doc-search").addEventListener("keydown", e => { if (e.key === "Enter") searchDoctors(); });
   searchDoctors();
+  if (window.initRecommend) window.initRecommend();
 }
 
 function initPAppointments() {
@@ -762,6 +830,7 @@ async function initPOverview() {
   if (rn.ok) {
     notifs.innerHTML = rn.data.length ? rn.data.slice(0, 3).map(notifCard).join("") : '<p class="muted">Nothing yet.</p>';
   }
+  if (window.initOverviewExtras) window.initOverviewExtras();
 }
 
 // ---------------------------------------------------------------- router
@@ -769,5 +838,5 @@ document.addEventListener("DOMContentLoaded", () => {
   const page = document.body.dataset.page;
   ({ login: initLogin, patient: initPatient, book: initBook, doctor: initDoctor, admin: initAdmin,
      "p-overview": initPOverview, "p-doctors": initPDoctors, "p-appointments": initPAppointments,
-     "p-notifications": initPNotifications, "p-calendar": initPCalendar }[page] || (() => {}))();
+     "p-notifications": initPNotifications, "p-calendar": initPCalendar, ...(window.PAGE_INITS || {}) }[page] || (() => {}))();
 });

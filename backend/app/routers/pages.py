@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from ..config import settings
 from ..database import get_db
 from ..errors import DomainError
-from ..models import ROLE_ADMIN, ROLE_DOCTOR, ROLE_PATIENT
+from ..models import ROLE_ADMIN, ROLE_DOCTOR, ROLE_PATIENT, ROLE_STAFF
 from ..security import clear_auth_cookies, get_optional_user, set_auth_cookies, verify_csrf
 from ..services import calendar as gcal
 from ..services.accounts import authenticate, register_user
@@ -53,7 +53,7 @@ router = APIRouter(tags=["pages"], include_in_schema=False)
 
 
 def _home_for(role: str) -> str:
-    return {ROLE_ADMIN: "/admin", ROLE_DOCTOR: "/doctor"}.get(role, "/patient")
+    return {ROLE_ADMIN: "/admin", ROLE_DOCTOR: "/doctor", ROLE_STAFF: "/staff"}.get(role, "/patient")
 
 
 def _ctx(request: Request, **extra) -> dict:
@@ -189,6 +189,48 @@ def patient_calendar(request: Request, db: Session = Depends(get_db)):
     if redirect:
         return redirect
     return render(request, "p_calendar.html", user=user, page_title="Google Calendar")
+
+
+@router.get("/patient/profile", response_class=HTMLResponse)
+def patient_profile(request: Request, db: Session = Depends(get_db)):
+    user, redirect = _guard(request, db, ROLE_PATIENT)
+    if redirect:
+        return redirect
+    return render(request, "p_profile.html", user=user, page_title="Profile & family")
+
+
+@router.get("/admin/settings", response_class=HTMLResponse)
+def admin_settings_page(request: Request, db: Session = Depends(get_db)):
+    user, redirect = _guard(request, db, ROLE_ADMIN)
+    if redirect:
+        return redirect
+    return render(request, "admin_settings.html", user=user, page_title="Clinic settings")
+
+
+@router.get("/admin/reference", response_class=HTMLResponse)
+def admin_reference_page(request: Request, db: Session = Depends(get_db)):
+    user, redirect = _guard(request, db, ROLE_ADMIN)
+    if redirect:
+        return redirect
+    return render(request, "admin_reference.html", user=user, page_title="Drugs & codes")
+
+
+@router.get("/staff", response_class=HTMLResponse)
+def staff_home(request: Request, db: Session = Depends(get_db)):
+    user, redirect = _guard(request, db, ROLE_STAFF)
+    if redirect:
+        return redirect
+    return render(request, "staff.html", user=user, page_title="Front desk")
+
+
+@router.get("/forgot-password", response_class=HTMLResponse)
+def forgot_page(request: Request):
+    return render(request, "forgot.html")
+
+
+@router.get("/reset-password", response_class=HTMLResponse)
+def reset_page(request: Request):
+    return render(request, "reset.html")
 
 
 @router.get("/patient/book/{doctor_id}", response_class=HTMLResponse)

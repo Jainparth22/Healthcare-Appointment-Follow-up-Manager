@@ -85,6 +85,35 @@ def _fresh_db():
     Base.metadata.drop_all(bind=engine)
 
 
+@pytest.fixture(autouse=True)
+def _reset_drug_cache():
+    from app.services import drugdb
+
+    drugdb.clear_cache()
+    yield
+    drugdb.clear_cache()
+
+
+@pytest.fixture(autouse=True)
+def _reset_runtime_settings():
+    """Admin setting overrides live on the process-global settings object."""
+    from app.services import runtime_settings
+
+    runtime_settings.reset_memory_to_defaults()
+    yield
+    runtime_settings.reset_memory_to_defaults()
+
+
+@pytest.fixture(autouse=True)
+def _reset_llm_breaker():
+    """The circuit breaker is process-global; never let one test open it for the next."""
+    from app.services.llm import base
+
+    base.breaker.reset()
+    yield
+    base.breaker.reset()
+
+
 @pytest.fixture
 def db():
     session = SessionLocal()

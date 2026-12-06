@@ -325,6 +325,16 @@ def main() -> int:
         r = b.get(f"/api/visits/appointments/{sched_id}/previsit")
         check("GET /{id}/previsit", r.status_code == 200, "" if r.status_code == 200 else r.text[:200])
 
+        # A visit can only be completed once it has (almost) started: move this
+        # booking's time into the past, as real time eventually would.
+        from app.database import utcnow
+        from app.models import Appointment as _Appt
+
+        with SessionLocal() as _db:
+            _a = _db.get(_Appt, sched_id)
+            _a.scheduled_start = utcnow() - dt.timedelta(minutes=10)
+            _db.commit()
+
         r = b.post(f"/api/visits/appointments/{sched_id}/complete", json={
             "doctor_notes": "Stable angina suspected. Advised rest, ECG follow-up in one week.",
             "prescriptions": [
@@ -354,7 +364,21 @@ def main() -> int:
 
         r = b.post(f"/api/visits/appointments/{sched_id}/complete",
                    json={"doctor_notes": "again", "prescriptions": []})
-        check("completing twice is rejected (409)", r.status_code == 409, f"status={r.status_code}")
+        check("completing twice is an idempotent replay (200, same prescriptions)",
+              r.status_code == 200 and len(r.json().get("prescriptions", [])) == 2,
+              f"status={r.status_code}")
+
+        # Doctor-in-the-loop: the AI draft is pending until the doctor approves it.
+        r = b.get("/api/visits/pending-approvals")
+        check("draft is listed under pending approvals",
+              r.status_code == 200 and any(x["appointment_id"] == sched_id for x in r.json()),
+              f"status={r.status_code}")
+        r = b.post(f"/api/visits/appointments/{sched_id}/summary/approve",
+                   json={"summary_text": "You have stable chest symptoms. Please rest and attend your ECG review in one week."})
+        check("doctor approves (and edits) the summary",
+              r.status_code == 200 and r.json()["approval_status"] == "approved", f"status={r.status_code}")
+        r = b.get(f"/api/visits/appointments/{sched_id}/brief")
+        check("doctor brief available", r.status_code == 200, f"status={r.status_code}")
 
         b.logout()
 

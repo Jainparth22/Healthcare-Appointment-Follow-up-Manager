@@ -3,6 +3,13 @@
 {% block content %}
 <h1>Find a doctor</h1>
 <p class="muted">Browse active specialists and check their availability.</p>
+<section class="ov-card" style="max-width:640px;margin:14px 0">
+  <strong>Not sure who to see?</strong>
+  <p class="muted" style="margin:4px 0 8px">Describe what is bothering you and we will suggest the right kind of doctor.</p>
+  <div class="row"><input id="rec-text" placeholder="e.g. itchy rash on my arms for two weeks">
+  <button class="btn-ghost" id="rec-btn" type="button">Suggest</button></div>
+  <div id="rec-result" style="margin-top:10px"></div>
+</section>
 <label style="max-width:640px">Filter by specialisation
 <div class="row"><input id="doc-search" placeholder="e.g. Cardiology">
 <button class="btn" id="doc-search-btn" type="button">Search</button></div></label>

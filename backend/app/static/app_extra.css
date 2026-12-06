@@ -31,3 +31,10 @@
 .nbadge.fail{background:var(--danger-bg);color:var(--danger)}
 .nbadge.pending{background:var(--warn-bg);color:var(--warn)}
 @media(max-width:900px){.app-shell{grid-template-columns:1fr}.app-side{position:static;height:auto}}
+
+/* ============ Workflow features ============ */
+.stack{display:flex;flex-direction:column;gap:12px}
+.badge.no_show{background:var(--danger-bg);color:var(--danger);border:1px solid rgba(155,47,31,.2)}
+details>summary{cursor:pointer}
+.tl-box ul{margin:8px 0 0}
+.ap-box textarea{width:100%}

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from ..celery_app import celery_app
 from ..database import SessionLocal
+from ..services import waitlist
 from ..services.booking import expire_stale_holds, generate_rolling_window
 
 
@@ -16,7 +17,11 @@ from ..services.booking import expire_stale_holds, generate_rolling_window
 def expire_holds_task() -> int:
     db = SessionLocal()
     try:
-        return len(expire_stale_holds(db))
+        freed: list[int] = []
+        expired = expire_stale_holds(db, freed)
+        waitlist.on_holds_expired(db, expired)
+        waitlist.offer_freed_slots(db, freed)
+        return len(expired)
     finally:
         db.close()
 

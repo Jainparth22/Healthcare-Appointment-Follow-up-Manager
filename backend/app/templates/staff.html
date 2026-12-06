@@ -1,0 +1,31 @@
+{% extends "base_app.html" %}
+{% block page %}staff{% endblock %}
+{% block nav %}
+<a href="/staff" class="active">◉ Today</a>
+{% endblock %}
+{% block content %}
+<section class="ov-card" style="margin-bottom:18px">
+  <h3>Book a walk-in / phone patient</h3>
+  <form id="walkin-form" class="stack">
+    <div class="grid-2">
+      <label>Patient name<input name="full_name" required></label>
+      <label>Phone<input name="phone" placeholder="+91..."></label>
+      <label>Email <small class="muted">(optional - they get a link to set a password)</small><input type="email" name="email"></label>
+      <label>Doctor<select name="doctor_id" id="wi-doctor" required></select></label>
+    </div>
+    <label>Reason / symptoms<input name="symptoms" maxlength="500"></label>
+    <div class="row"><input type="date" id="wi-date"><button class="btn-ghost" id="wi-fetch" type="button">Show free slots</button></div>
+    <div id="wi-slots" class="slots"></div>
+    <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="check_in" checked> Check in now</label>
+    <button class="btn" type="submit" id="wi-submit" disabled>Book selected slot</button>
+  </form>
+</section>
+<datalist id="drug-list"></datalist>
+<section class="ov-card">
+  <div class="row space-between">
+    <div><h2>Today's appointments</h2><p class="muted">Check patients in as they arrive; mark a no-show once the grace period has passed.</p></div>
+    <button class="btn-ghost" id="refresh-today" type="button">Refresh</button>
+  </div>
+  <div id="today-list" class="list" style="margin-top:14px"></div>
+</section>
+{% endblock %}

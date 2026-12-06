@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block page %}reset{% endblock %}
+{% block content %}
+<div class="auth-wrap">
+  <div class="card auth-card">
+    <h1 class="gradient-text">Choose a new password</h1>
+    <form id="reset-form" class="stack">
+      <label>New password<input type="password" name="new_password" minlength="8" autocomplete="new-password" required></label>
+      <button class="btn" type="submit">Update password</button>
+    </form>
+    <div id="reset-msg" class="alert hidden"></div>
+    <p><a href="/login">Back to log in</a></p>
+  </div>
+</div>
+{% endblock %}
