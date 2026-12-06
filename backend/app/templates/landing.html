@@ -26,7 +26,7 @@
 <!-- HERO — asymmetric with floating demo -->
 <header class="lp-hero">
   <div class="lp-hero-left">
-    <span class="lp-eyebrow">● Healthcare Appointment &amp; Follow-up Manager · Live on Railway</span>
+    <span class="lp-eyebrow">● Healthcare Appointment &amp; Follow-up Manager · Demo build</span>
     <h1>Care,<br>without the<br><span class="lp-accent">wait &amp; worry.</span></h1>
     <p class="lp-sub">From finding a doctor to post-visit summaries — CityClinic keeps patients,
     doctors and admins in sync with holds that never double-book, AI that never blocks, and emails that never get lost.</p>
@@ -36,7 +36,7 @@
     </div>
     <div class="lp-trust">
       <div class="lp-trust-avatars"><span>◎</span><span>◎</span><span>◎</span></div>
-      <small><b>1,200+</b> holds · <b>0</b> double-books · p95 &lt; 180ms</small>
+      <small><b>Race-tested</b> booking · exactly one winner per slot · works offline without AI keys</small>
     </div>
   </div>
 
@@ -57,7 +57,7 @@
 </header>
 
 <!-- STRIP -->
-<div class="lp-strip"><span>Lock-free CAS</span> • <span>At-least-once outbox</span> • <span>PKCE OAuth</span> • <span>Gemini 3.6</span> • <span>Beat sweeps every 60s</span></div>
+<div class="lp-strip"><span>Lock-free CAS</span> • <span>At-least-once outbox</span> • <span>PKCE OAuth</span> • <span>Optional AI (Gemini / Claude)</span> • <span>Beat sweeps every 60s</span></div>
 
 <!-- THREE EXPERIENCES -->
 <section class="lp-section lp-tint" id="about">
@@ -82,7 +82,7 @@
       <div class="lp-card"><span class="lp-ico">✉️</span><h3>Emails that don't get lost</h3><p>Outbox <code>dedupe_key</code>, sweep every 120s, <code>dead</code> after 5 tries — visible to admin.</p></div>
       <div class="lp-card"><span class="lp-ico">📅</span><h3>Calendar for both</h3><p>Create on confirm, update on reschedule, delete on cancel/leave — per-user encrypted tokens.</p></div>
       <div class="lp-card"><span class="lp-ico">💊</span><h3>Reminders you can trust</h3><p><code>1-0-1</code>, <code>q8h</code>, <code>twice daily</code> → normalized, idempotent <code>(presc, scheduled_at)</code>.</p></div>
-      <div class="lp-card" style="background:linear-gradient(135deg, #173F3A 0%, #1E4E48 100%); color:#EAF3EF; border:none"><span class="lp-chip" style="background:#C85A3F;color:#fff">LIVE</span><h3 style="color:#fff">AI that never blocks</h3><p style="color:#B9CDC5">Gemini 3.6 structured <code>Low/Med/High</code> + fallback heuristic, prompt & latency stored.</p></div>
+      <div class="lp-card" style="background:linear-gradient(135deg, #173F3A 0%, #1E4E48 100%); color:#EAF3EF; border:none"><span class="lp-chip" style="background:#C85A3F;color:#fff">OPTIONAL</span><h3 style="color:#fff">AI that never blocks</h3><p style="color:#B9CDC5">With a key set: structured <code>Low/Med/High</code> urgency from Gemini or Claude. Without one: rule-based fallback. Prompt and latency stored.</p></div>
     </div>
   </div>
 </section>
@@ -129,13 +129,13 @@
 <section class="lp-dark">
   <div class="lp-wrap lp-dark-grid">
     <div>
-      <span class="lp-kicker light">● Gemini 3.6 · Included</span>
+      <span class="lp-kicker light">● AI · Optional, with a key</span>
       <h2>AI that helps, never stalls.</h2>
-      <p class="lp-dark-sub">Prompts verbatim from the spec. Every call timed, stored, and retried with a deterministic fallback — the booking never waits for the model.</p>
+      <p class="lp-dark-sub">Prompts verbatim from the spec. Every call is timed and stored, and a failure falls back to a deterministic rule-based result — the booking never waits for the model. A doctor approves each summary before the patient sees it.</p>
       <code class="lp-dark-code">Analyse these symptoms and return: urgency… Symptoms: {symptoms}</code>
     </div>
     <div class="lp-dark-card">
-      <span class="lp-kicker light">Recent summary</span>
+      <span class="lp-kicker light">Example (illustrative)</span>
       <div class="lp-dark-row"><label>Input</label><b>not able to sleep due to panic attack</b></div>
       <div class="lp-dark-row"><label>Output</label><b><span class="urgency Medium">Medium</span> · Insomnia secondary to panic attacks</b></div>
       <div class="lp-dark-row"><label>Stored</label><b>provider gemini / latency 1.2s / status ok</b></div>
@@ -148,7 +148,7 @@
   <div class="lp-wrap">
     <div class="lp-cta-band">
       <h2>Ready when you are.</h2>
-      <p>Zero external infra locally (SQLite + eager + console). Full Postgres + Redis + Beat on Railway.</p>
+      <p>Zero external infra locally (SQLite + eager + console). Postgres + Redis + Celery Beat in production.</p>
       <div class="lp-hero-actions lp-center-actions">
         <a class="lp-cta" href="/login">Book an appointment →</a>
         <a class="lp-ghost" href="/docs" target="_blank">Explore API docs</a>
@@ -166,6 +166,6 @@
       <a href="#features">Features</a><a href="#how">How it works</a><a href="/login">Sign in</a>
     </div>
   </div>
-  <div class="lp-wrap lp-copy">© 2026 CityClinic · Built with FastAPI + Celery + Gemini</div>
+  <div class="lp-wrap lp-copy">© 2026 CityClinic · Built with FastAPI + Celery</div>
 </footer>
 {% endblock %}
