@@ -46,3 +46,9 @@ Thumbs.db
 # ---- Runtime data ----
 backend/uploads/
 uploads/
+
+# SQLite write-ahead log and shared-memory files
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
