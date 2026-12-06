@@ -40,13 +40,16 @@ def slot_lock(slot_id: int, ttl_ms: int | None = None):
     key = f"lock:slot:{slot_id}"
     token = secrets.token_hex(16)
     ttl = ttl_ms or settings.LOCK_TTL_MS
-    acquired = False
+    # Only the Redis calls are guarded. An error raised inside the `with` block
+    # (such as "slot already taken") must pass through to the caller.
     try:
         acquired = bool(client.set(key, token, nx=True, px=ttl))
-        yield acquired
     except Exception as exc:  # noqa: BLE001
         logger.warning("slot lock error (%s); failing open", exc)
         yield True
+        return
+    try:
+        yield acquired
     finally:
         if acquired:
             with contextlib.suppress(Exception):

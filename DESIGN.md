@@ -1,6 +1,6 @@
 # DESIGN.md — Healthcare Appointment & Follow-up Manager
 
-This is the required design write-up covering the four graded hard problems:
+This design note covers four hard problems:
 double-booking prevention, slot-hold mechanism, doctor-leave conflict handling,
 and notification-failure handling. It also states how the system degrades when
 external dependencies (LLM, email, calendar, Redis) are unavailable. Deeper
@@ -79,11 +79,12 @@ leave or absence reopens only slots no other leave or absence still covers.
 
 ## Notification-failure handling (at-least-once outbox)
 
-Email, SMS and WhatsApp are never sent inline. Every message is first persisted
-to `email_outbox` with a unique `dedupe_key`, *then* a Celery task delivers it.
-On failure `attempts` increments and the row is retried up to `max_attempts`,
-then marked `dead` (visible to admins). A Beat sweep re-drives pending rows
-every 120s, so a provider outage self-heals and `dedupe_key` prevents duplicates.
+Email is not sent inline. A message is written to `email_outbox` with a unique
+`dedupe_key`, then a worker claims the row and sends it. On failure `attempts`
+rises until `max_attempts`, after which the row is `dead` (visible to admins).
+A Beat sweep runs every 120s. Delivery is at-least-once, not exactly-once: a
+crash after the mail server accepts a message resends it. The row is written
+after the booking commits, so a crash between the two loses that message.
 
 ## Graceful degradation
 

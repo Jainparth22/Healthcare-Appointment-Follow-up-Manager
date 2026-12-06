@@ -13,6 +13,9 @@ from functools import lru_cache
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+DEFAULT_SECRET = "dev-secret-change-me-in-production"
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8", extra="ignore", case_sensitive=False
@@ -23,7 +26,7 @@ class Settings(BaseSettings):
     ENV: str = "development"
     DEBUG: bool = True
     LOG_LEVEL: str = "INFO"
-    SECRET_KEY: str = "dev-secret-change-me-in-production"
+    SECRET_KEY: str = DEFAULT_SECRET
     BASE_URL: str = "http://localhost:8000"
     # IANA timezone the clinic's working hours are expressed in.
     CLINIC_TZ: str = "Asia/Kolkata"
@@ -51,6 +54,7 @@ class Settings(BaseSettings):
 
     # ---- Booking / slots ----
     HOLD_MINUTES: int = 10          # how long a slot stays reserved during form-fill
+    MAX_ACTIVE_HOLDS: int = 3       # unconfirmed slots one patient may hold at once
     SLOT_WINDOW_DAYS: int = 60      # rolling horizon of pre-generated slots
     LOCK_TTL_MS: int = 5000         # Redis slot-lock TTL
     MAX_ACTIVE_APPOINTMENTS: int = 5    # per patient (holding + confirmed)
@@ -127,8 +131,24 @@ class Settings(BaseSettings):
     # ---- Seed / demo ----
     SEED_ADMIN_EMAIL: str = "admin@clinic.test"
     SEED_ADMIN_PASSWORD: str = "admin12345"
+    # In production the demo doctor and patient (public passwords) are created only if true.
+    SEED_DEMO: bool = False
 
     # ---------- Derived helpers ----------
+    @property
+    def is_production(self) -> bool:
+        return self.ENV.strip().lower() == "production"
+
+    def require_safe_secret(self) -> None:
+        """Refuse to run a deployment with a missing, public or short signing key."""
+        deployed = self.is_production or not self.is_sqlite
+        weak = self.SECRET_KEY == DEFAULT_SECRET or len(self.SECRET_KEY) < 32
+        if deployed and weak:
+            raise RuntimeError(
+                "SECRET_KEY must be set to at least 32 random characters when ENV=production "
+                "or a server database is used."
+            )
+
     @property
     def celery_broker(self) -> str:
         return self.CELERY_BROKER_URL or self.REDIS_URL

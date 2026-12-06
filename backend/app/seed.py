@@ -59,12 +59,18 @@ def _get_or_create_user(db, *, email, password, full_name, role, phone=None) -> 
 
 
 def seed() -> None:
+    settings.require_safe_secret()
     # For SQLite (dev/tests) create tables directly; Postgres uses Alembic.
     if settings.is_sqlite:
         Base.metadata.create_all(bind=engine)
 
     db = SessionLocal()
     try:
+        demo = settings.SEED_DEMO or not settings.is_production
+        if settings.is_production and settings.SEED_ADMIN_PASSWORD == "admin12345":
+            logger.warning("SEED_ADMIN_PASSWORD is the public default: no accounts seeded.")
+            return
+
         # ---- Admin ----
         admin, created = _get_or_create_user(
             db,
@@ -75,11 +81,7 @@ def seed() -> None:
         )
         logger.info("admin %s (%s)", admin.email, "created" if created else "exists")
 
-        # Demo doctor / patient / front-desk accounts have publicly documented passwords:
-        # never create them on a production deployment (deploy configs run this on every start).
-        if settings.ENV.lower() in ("production", "prod"):
-            logger.warning("ENV=production: only the admin account was ensured; demo accounts skipped")
-            print("\nProduction seed: admin ensured; demo doctor/patient/staff accounts were NOT created.\n")
+        if not demo:
             return
 
         # ---- Sample doctor + profile + working hours ----

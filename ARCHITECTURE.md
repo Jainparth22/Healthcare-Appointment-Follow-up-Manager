@@ -10,13 +10,13 @@ summary of the four graded problems, see [DESIGN.md](DESIGN.md). For plain-langu
 ## 1. Component overview
 
 One codebase runs as three process roles (web / worker / beat) plus Redis and a
-SQL database. The web tier serves both the JSON API and the Jinja+HTMX pages —
+SQL database. The web tier serves both the JSON API and the Jinja pages —
 a single deployable service, no separate SPA.
 
 ```mermaid
 flowchart TB
   subgraph Client
-    B["Browser — Jinja pages + HTMX"]
+    B["Browser — Jinja pages + JavaScript"]
     API["API clients — Bearer JWT"]
   end
 
@@ -69,7 +69,7 @@ tasks/        thin Celery wrappers that call services/
 ```
 
 Routers stay thin; all invariants live in `services/booking.py` so they hold
-regardless of whether a call arrives via API, an HTMX page post, or a Celery
+regardless of whether a call arrives via API, a page form post, or a Celery
 task.
 
 ## 3. Data model
@@ -173,7 +173,7 @@ of hold, confirm, leave, and outbox lives in [DESIGN.md](DESIGN.md).
 | Dependency | Failure | Behaviour | Recovery |
 |---|---|---|---|
 | **LLM (Gemini)** | no key / timeout / API error / bad schema | Deterministic keyword urgency + templated summary; stored `status='fallback'` | Automatic next call; booking never blocked |
-| **Email** | SMTP/provider down | Outbox row stays `pending`/`failed`, retried with backoff; `dead` after `max_attempts` | Beat sweep re-drives; `dedupe_key` prevents dupes |
+| **Email** | SMTP/provider down | Row stays `pending`/`failed`, retried up to `max_attempts`, then `dead` | Beat sweep; a row is claimed before sending (at-least-once) |
 | **Calendar** | OAuth unconfigured/revoked | Logged no-op / mark disconnected; surfaced to user | Reconnect via OAuth; task retried |
 | **Redis** | down | Cache no-op (DB fallback), lock fails open, rate-limit fails open, idempotency no-op | CAS + unique indexes keep correctness |
 | **Celery broker** | down | Eager mode runs inline; or tasks queue when broker returns | `broker_connection_retry_on_startup` |
@@ -191,6 +191,7 @@ Task modules: `tasks/email.py`, `tasks/calendar.py`, `tasks/reminders.py`,
 |---|---|---|---|
 | Expire stale holds | `holds.expire` | 60s | Return abandoned `held` slots to `free`, appt→`expired` |
 | Sweep email outbox | `email.sweep` | 120s | Re-drive `pending`/`failed` outbox rows |
+| Extend reminders | `reminders.extend` | daily 01:30 UTC | Schedule further doses of long prescriptions |
 | Medication reminders | `reminders.medications` | 60s | Dispatch due medication reminders |
 | Appointment reminders | `reminders.appointments` | 300s | Upcoming-visit reminders |
 | Generate slot window | `slots.generate` | daily 02:15 UTC | Roll the `SLOT_WINDOW_DAYS` horizon forward |
@@ -265,7 +266,7 @@ transparently — correctness never depends on the cache.
 | Booking UX | Two-phase hold | Immediate atomic book | A hold reserves the slot while the patient fills symptoms + reviews the AI summary, so they never lose it mid-flow; Beat expiry reclaims abandonment. |
 | Notifications | Persist-then-send outbox | Send inline in the request | Durable, retryable, dedupe-keyed, at-least-once — survives provider outages and never blocks the request. |
 | LLM | Provider protocol + deterministic fallback | Hard-depend on one vendor | Swap Gemini↔Anthropic via config; the app is correct even with no key. |
-| Frontend | Jinja + HTMX, one service | Separate SPA | Fewer moving parts, no CORS/build pipeline, server-rendered clinical UI; HTMX gives the interactive slot/hold/summary flows. |
+| Frontend | Jinja + plain JavaScript, one service | Separate SPA | Fewer moving parts, no CORS or build pipeline. |
 | Migrations | Alembic + single `DATABASE_URL` | Separate schemas per engine | One schema definition, `render_as_batch` for SQLite ALTERs, identical models across dev and prod. |
 
 ## 13. Local vs. production topology

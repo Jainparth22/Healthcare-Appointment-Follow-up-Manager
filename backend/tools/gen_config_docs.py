@@ -51,6 +51,7 @@ GROUPS: list[tuple[str, list[tuple[str, str]]]] = [
         ("NO_SHOW_GRACE_MINUTES", "How long after the start time before a patient can be marked a no-show."),
         ("COMPLETE_EARLY_GRACE_MINUTES", "How long before its start a doctor may complete a visit."),
         ("WAITLIST_MAX_ACTIVE", "Most active waitlist entries per patient."),
+        ("MAX_ACTIVE_HOLDS", "Most unconfirmed slot holds one patient may have at once (not exact under simultaneous requests)."),
     ]),
     ("AI & privacy", [
         ("LLM_PROVIDER", "`gemini` or `anthropic`."),
@@ -100,7 +101,8 @@ GROUPS: list[tuple[str, list[tuple[str, str]]]] = [
     ]),
     ("Demo data", [
         ("SEED_ADMIN_EMAIL", "Admin created by `python -m app.seed`."),
-        ("SEED_ADMIN_PASSWORD", "Its password. Production refuses to start while this is the demo value."),
+        ("SEED_ADMIN_PASSWORD", "Its password. Production seeds no accounts while this is the public demo value."),
+        ("SEED_DEMO", "In production, also create the demo doctor, patient and front-desk accounts (their passwords are public)."),
     ]),
 ]
 DESCRIPTIONS = {k: d for _g, items in GROUPS for k, d in items}

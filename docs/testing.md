@@ -24,8 +24,9 @@ Everything runs on a throw-away SQLite file with no Redis, no API keys and tasks
 | `test_realworld_gaps.py` | 23 | Typo/Hinglish/Devanagari triage set, prescribing safety + override, consent, history sharing, data export/deletion, dose-time preferences, one-tap links, partial-day blocks, walk-ins, invoices, nudges, **RBAC matrix** |
 | `test_settings_drugs_coding_vitals.py` | 36 | Admin settings (bounds, all-or-nothing, secrets rejected, multi-process sync), drug resolution/allergy/interaction/max-dose/duplicates, CSV import, ICD coding, vitals validation/flags/alerts |
 | `test_pages.py` | 11 | Every server-rendered page renders for the right role and redirects others |
-| `test_docs.py` | 20 | Generated docs are current, every setting is documented, every endpoint has a description, every doc link and anchor resolves, production seeding creates only the admin |
-| **Total** | **186** | |
+| `test_docs.py` | 21 | Generated docs are current, every setting is documented, every endpoint has a description, every doc link and anchor resolves, production seeding creates only the admin |
+| `test_regressions.py` | 40 | One test per defect found in review, each written to fail before its fix: calendar OAuth state not usable as a login, weak production secret refused, stale cancel / reschedule cannot free another patient's slot, hold limit, simultaneous completion saves one prescription, medicine frequency parsing (unfamiliar wording schedules nothing, weekly reminders a week apart), an outbox row is sent once, the AI timeout returns on time, losing a booking race with Redis up is a 409 not a 500 |
+| **Total** | **227** | |
 
 ## 2. Three kinds of evidence
 
@@ -49,7 +50,7 @@ Everything runs on a throw-away SQLite file with no Redis, no API keys and tasks
 - any relative link or `#anchor` in `README.md`, `ARCHITECTURE.md`, `DESIGN.md` or `docs/*.md` points at something that does not exist;
 - a setting is missing from `backend/.env.example`;
 - `DESIGN.md` exceeds its 800-word limit;
-- a size claim in the README ("400+-line ARCHITECTURE.md", "1,000+-line docs/") is no longer true.
+- a count the README states (settings, tables) no longer matches the code;
 
 Fix by running `PYTHONPATH=. python -m tools.gen_api_docs` and `python -m tools.gen_config_docs`, then commit the result.
 

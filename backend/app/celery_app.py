@@ -17,6 +17,8 @@ from celery.schedules import crontab
 
 from .config import settings
 
+settings.require_safe_secret()
+
 celery_app = Celery(
     "hcv",
     broker=settings.celery_broker,

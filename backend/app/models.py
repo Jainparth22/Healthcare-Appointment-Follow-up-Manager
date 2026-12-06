@@ -62,6 +62,7 @@ APPROVAL_PENDING = "pending"
 APPROVAL_APPROVED = "approved"
 
 OUTBOX_PENDING = "pending"
+OUTBOX_SENDING = "sending"
 OUTBOX_SENT = "sent"
 OUTBOX_FAILED = "failed"
 OUTBOX_DEAD = "dead"

@@ -1,5 +1,3 @@
-## Live Deploy Link - https://hcv-parth.up.railway.app/
-
 # Healthcare Appointment & Follow-up Manager
 
 A clinic platform with **patient, doctor, front-desk and admin** portals that covers the whole care loop:
@@ -84,16 +82,18 @@ Brings up **Postgres + Redis + web + Celery worker + Celery Beat**. The web
 container runs `alembic upgrade head`, seeds demo data, then serves.
 
 ```bash
+export SECRET_KEY=$(python -c "import secrets;print(secrets.token_urlsafe(48))")
+# Windows PowerShell: $env:SECRET_KEY = python -c "import secrets;print(secrets.token_urlsafe(48))"
 docker compose up --build
 ```
 
 Then open http://localhost:8000/ . Secrets are read from your shell / a repo-root
-`.env` (all optional — the stack boots with safe defaults):
+`.env` (`SECRET_KEY` is required, the rest are optional):
 
 ```bash
 GEMINI_API_KEY=...        # live AI summaries (else deterministic fallback)
 EMAIL_BACKEND=smtp        # real email (else console)
-SECRET_KEY=...            # change in production
+SECRET_KEY=...            # required, 32+ random characters
 ```
 
 Watch the worker/beat logs to see tasks flowing through Redis (hold expiry every
@@ -142,7 +142,7 @@ were exercised with fakes and the offline fallback (no API key in CI). Details: 
 ## Configuration
 
 All settings are environment variables (`pydantic-settings`); copy [`backend/.env.example`](backend/.env.example) to `backend/.env`.
-**Nothing is required to start.** All 70 settings, their defaults and whether an admin can change them live are in
+**Nothing is required to start.** All 72 settings, their defaults and whether an admin can change them live are in
 **[docs/configuration.md](docs/configuration.md)**. The ones you will touch first:
 
 | Variable | Default | Purpose |
@@ -249,7 +249,7 @@ On SQLite the app also creates tables at startup; Postgres needs `alembic upgrad
 
 ```bash
 cd backend
-pytest                                     # 186 tests, ~1 minute, no external services
+pytest                                     # 227 tests, ~1 minute, no external services
 PYTHONPATH=. python tools/e2e_journey.py   # 68 checks through the real cookie + CSRF path
 ```
 
@@ -268,7 +268,7 @@ current, every setting documented, every link alive). What is *not* covered (rea
 ├── backend/
 │   ├── app/
 │   │   ├── main.py            # app factory, request IDs, security headers, startup guard, routers
-│   │   ├── config.py          # 70 settings (+ production safety guard)
+│   │   ├── config.py          # 72 settings (+ production safety guard)
 │   │   ├── models.py          # 27 SQLAlchemy tables
 │   │   ├── security.py        # bcrypt, JWT (revocable), cookie/bearer, RBAC, CSRF
 │   │   ├── routers/           # auth, doctors, appointments, visits, workflow, profile, ai, clinical,
@@ -282,7 +282,7 @@ current, every setting documented, every link alive). What is *not* covered (rea
 │   │   ├── templates/ static/ # Jinja pages; app.js + features.js
 │   │   ├── seed.py refdata.py # demo seed · drug/ICD loader CLI
 │   ├── alembic/               # 4 migrations
-│   ├── tests/                 # 186 tests (+ eval/ triage cases)
+│   ├── tests/                 # 227 tests (+ eval/ triage cases)
 │   ├── tools/                 # e2e_journey, eval_llm, gen_api_docs, gen_config_docs
 │   └── requirements.txt · .env.example · Dockerfile · fly.toml
 ├── docs/                      # how-it-works, user-guide, clinical-safety, operations, configuration*, api-reference*, data-model, testing
@@ -292,55 +292,33 @@ current, every setting documented, every link alive). What is *not* covered (rea
 
 ---
 
-## 🚀 Why This Project Stands Out (For Recruiters)
+## What to look at
 
-I'm **Parth Jain** — CS undergrad @ VIT Bhopal. I built this project to demonstrate that I don't just write "happy path" code; I build systems that behave correctly under race conditions, partial failures, and real-world edge cases. 
-
-This isn't a simple CRUD demo. Every layer is intentional. My goal was to prove I can **design before I code** (translating a 186-line plan into a 400+-line `ARCHITECTURE.md` and a 1,000+-line `docs/` set), **prove correctness logically**, and **ship a resilient system** that runs degraded on `sqlite:///` locally, yet scales effortlessly to `Postgres+Redis+Celery` in production.
-
-### 🧠 Core CS Skills & Architecture Demonstrated
-- **Distributed Concurrency & ACID:** Implemented a lock-free Compare-And-Swap (CAS) state machine in `services/booking.py`. This ensures zero double-bookings without relying on DB-specific `SELECT FOR UPDATE` locks.
-- **System Resilience (Graceful Degradation):** Designed the architecture so that the core booking flow never breaks. If Redis goes down, caching and rate-limiting fail open. If the LLM times out, a deterministic fallback heuristic kicks in. If the email API fails, an at-least-once Celery outbox pattern queues the message for retry.
-- **Advanced State Management:** Separated the domain model into `slots` (inventory/concurrency) and `appointments` (clinical record), ensuring that racing happens only on slots, keeping clinical writes contention-free.
-- **Security & Authorization:** Engineered dual-mode authentication (Cookie for UI, Bearer JWT for API). Implemented robust CSRF double-submit tokens and Fernet encryption at-rest for Google OAuth refresh tokens.
-
-### 💡 Key Problem Solving & Decisions
-| The Challenge | My Approach | The "Why" |
+| Problem | Approach | Where |
 |---|---|---|
-| **Preventing Double Bookings** | Single atomic `UPDATE ... WHERE status` CAS. | It is DB-agnostic (works on both SQLite and Postgres), avoids long transactions, and `rowcount` acts as an absolute proof of victory. |
-| **Slot Availability Calculation** | Materialized pre-generated rows instead of dynamic gap calculation. | Gives a natural row-level lock target, enables `ON CONFLICT DO NOTHING` idempotency, and maintains a clean audit trail. |
-| **Abandonment during Form-Fill** | A 2-phase hold (`free → held` for 10m). | Safely reserves the slot while patients read the AI summary, with a background Celery Beat sweep to reclaim abandoned holds. |
-| **Notification Failures** | Persist-then-send outbox table + 120s Beat sweep. | Guarantees durable, exactly-once delivery (via `dedupe_key`), surviving transient SMTP/Provider outages. |
-| **Doctor Leave Conflicts** | Atomic cascade: cancels appointments, enqueues emails, deletes calendar events. | Ensures no data anomalies exist when a doctor takes sudden leave. Bumped cache versions provide O(1) cache invalidation. |
+| Two people booking one slot | One conditional `UPDATE`; the row count decides | `services/booking.py` |
+| Stale cancel or reschedule | Compare-and-set on the appointment too; a slot is released only by the appointment holding it | `services/booking.py` |
+| Finishing a visit twice | The visit is claimed and prescriptions saved in one transaction | `routers/visits.py` |
+| Medicine schedules | Only fully recognised wording creates reminders | `services/reminders.py` |
+| Email retries | Outbox row claimed before sending | `services/email.py` |
+| Slow or missing AI | Stop waiting after the timeout, use a fallback | `services/llm/` |
+| Calendar connect | State signed with its own key and tied to the browser | `routers/integrations.py` |
 
----
+Each of these has a test in [`backend/tests`](backend/tests).
 
-## 🔍 How to Test Like an Engineer (Live App Walkthrough)
+## Limits
 
-I want you to try breaking the app at **[https://hcv-parth.up.railway.app](https://hcv-parth.up.railway.app)**. Here is exactly what to notice:
+- Email is at-least-once: a crash at the wrong moment can resend, and a crash just after a booking can lose its message.
+- Rate limits, caching and idempotency replay need Redis and switch off without it.
+- The limit of 3 unconfirmed holds is not exact under simultaneous requests.
+- Fallback urgency is rule-based (negation-aware, tolerant of typos and Hinglish) and has not been clinically validated.
+- Without an AI key the visit summary is the doctor's notes as written.
+- Reminders use fixed clinic times. Wording such as "twice a week" or "monthly" creates none, and the doctor is told.
+- Tests run on SQLite without Redis. Not for real patient data.
 
-### 1. Upfront Polish & Performance (30s)
-* **The Design:** Check out the warm mid-greige, terracotta, and forest UI (`style.css`). It's intentionally designed not to look like another generic "dark mode AI" wrapper.
-* **Frictionless Login:** Go to `/login` and tap the demo buttons to instantly fill credentials (`patient@clinic.test`, `dr.rao@clinic.test`, `admin@clinic.test`).
-* **Performance:** Notice the speed. `GET /api/doctors` is cached and versioned. Assets are properly cache-busted via mtime.
+## Corrections to earlier versions
 
-### 2. The Patient Flow (Concurrency in Action)
-* **Start a Hold:** Log in as Patient. Search doctors and pick a slot. Notice the `Idempotency-Key` being sent under the hood (preventing double-creation on network retries).
-* **The Countdown:** Watch the live `Hold: MM:SS` countdown timer. It turns red under 1 minute.
-* **AI Degradation Test:** Submit symptoms. The app uses a Gemini LLM, but if you look at the backend code, you'll see a deterministic offline fallback heuristic (`_HIGH`/`_MEDIUM`) ready to take over if the AI fails.
-* **The Guarantee:** Open a second incognito tab. Try to book the exact same slot. You will immediately hit a `409` conflict — this is the CAS barrier protecting the DB.
-* **Rescheduling:** Try to reschedule. The app fetches available slots and only frees your old slot *if* the new CAS hold succeeds.
-
-### 3. Subtle Engineering Details
-* **Idempotent Holds:** If you click "Hold" twice on the same slot as the same patient without an idempotency key, it doesn't throw a 409. It returns your *existing* holding appointment. This handles edge cases where Redis is down and rate-limits fail open!
-* **UX Nuances:** The Patient appointments page is deliberately collapsed to avoid clutter. Prescriptions intelligently show "pending (+2 more)" previews.
-* **Security Checks:** Inspect network requests. Every mutating `POST` echoes an `X-CSRF-Token` header. Rate limiting (`30/300s`) protects the endpoints.
-
-### 4. Doctor & Admin Workflows
-* **Doctor Experience:** Log in as a Doctor. Notice how the schedule is auto-sorted, and the AI pre-visit urgency badges help prioritize. Complete a visit with shorthand notes (e.g., `1-0-1`, `PRN`), and see it automatically generate a patient-friendly summary and medication reminders (capped at 30 days via a unique constraint).
-* **Admin Experience:** Log in as Admin. Put a doctor on leave. Notice the system's atomicity: it adds `blocked` slots, queues per-patient cancellation emails, and handles calendar deletes. Removing the leave flips the slots back to `free` without erroneously restoring cancelled appointments.
-
-**Deployment Proof:** The app runs with full CI/CD on Railway, mapping `fly.toml` to a `Postgres + Redis + Celery + FastAPI` topology. It boots with `alembic upgrade head` and idempotent data seeding. Legal pages exist (`/privacy#tos`) for OAuth domain consent screens.
+Earlier versions had these faults, now fixed: a calendar-connect value could be used as a login; a deployment could start with the public default secret; simultaneous requests could duplicate prescriptions, send an email twice or free another patient's slot; weekly medicines were reminded daily; and the AI timeout did not stop the wait.
 
 ## Deployment notes
 
@@ -351,6 +329,6 @@ Full guide: **[docs/operations.md](docs/operations.md)**. In short:
 - **Worker + Beat:** one or more `celery worker`; **exactly one** `celery beat`.
 - **`ENV=production` is guarded:** the app refuses to start without a unique 32+-char `SECRET_KEY`, `DEBUG=false`, `COOKIE_SECURE=true`,
   a non-demo admin password and Postgres (and, with payments on, a real provider). `fly.toml` sets `ENV=production`, so set these secrets first.
-- **Production seeding creates only the admin**; demo accounts are skipped. Set `FERNET_KEY` explicitly before ever rotating `SECRET_KEY`.
+- **Production seeding creates only the admin**; demo accounts are skipped unless `SEED_DEMO=true`, and nothing is seeded while `SEED_ADMIN_PASSWORD` is the public demo value. Set `FERNET_KEY` explicitly before ever rotating `SECRET_KEY`.
 - Use a **persistent volume** for `UPLOAD_DIR`; back it up with the database.
 - Secrets are never committed — everything comes from the environment.

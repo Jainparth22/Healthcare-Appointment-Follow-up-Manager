@@ -1,4 +1,4 @@
-"""Server-rendered HTML pages (Jinja2 + HTMX).
+"""Server-rendered HTML pages (Jinja2 + plain JavaScript).
 
 The pages are thin shells: they enforce the role gate and render layout, then
 ``app.js`` drives the dynamic flows by calling the JSON APIs with the session

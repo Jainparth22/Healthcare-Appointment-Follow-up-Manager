@@ -1,20 +1,23 @@
-"""Email service: pluggable backends + a durable outbox.
+"""Email service: pluggable backends + an outbox.
 
-Delivery is **at-least-once**: every message is persisted to ``email_outbox``
-(with a unique ``dedupe_key``) before any send attempt. A Celery task sends it;
-failures back off and retry up to ``max_attempts`` then land in ``dead``. A
-periodic sweep (``dispatch_pending``) also picks up anything still pending, so
-even if the enqueue-time ``.delay()`` never fired (e.g. broker was down) the
-mail still goes out. ``dedupe_key`` guarantees no double-send.
+Every message is written to ``email_outbox`` (unique ``dedupe_key``) before a
+send is attempted. A worker claims the row before sending, so two workers do not
+send it at once. Failures are retried up to ``max_attempts``, then ``dead``.
+
+Delivery is **at-least-once**, not exactly-once: a crash after the mail server
+accepts a message but before the row is marked sent causes a resend. The row is
+written after the booking transaction commits, not inside it, so a crash between
+the two loses that message.
 """
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import smtplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from ..config import settings
@@ -23,6 +26,7 @@ from ..models import (
     OUTBOX_DEAD,
     OUTBOX_FAILED,
     OUTBOX_PENDING,
+    OUTBOX_SENDING,
     OUTBOX_SENT,
     EmailOutbox,
 )
@@ -176,6 +180,17 @@ def enqueue_email(
     return outbox_id
 
 
+# A worker that died while sending leaves its row "sending"; retry it after this.
+STALE_AFTER = dt.timedelta(minutes=10)
+
+
+def _claimable(now: dt.datetime):
+    return or_(
+        EmailOutbox.status.in_((OUTBOX_PENDING, OUTBOX_FAILED)),
+        and_(EmailOutbox.status == OUTBOX_SENDING, EmailOutbox.scheduled_at < now - STALE_AFTER),
+    )
+
+
 def deliver_outbox(outbox_id: int) -> str:
     """Attempt to send one outbox row. Returns its resulting status.
 
@@ -184,8 +199,16 @@ def deliver_outbox(outbox_id: int) -> str:
     """
     db = SessionLocal()
     try:
+        # Claim the row first, so two workers cannot send the same message.
+        claimed = db.execute(
+            update(EmailOutbox)
+            .where(EmailOutbox.id == outbox_id, _claimable(utcnow()))
+            .values(status=OUTBOX_SENDING, scheduled_at=utcnow())
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        db.commit()
         row = db.get(EmailOutbox, outbox_id)
-        if row is None or row.status in (OUTBOX_SENT, OUTBOX_DEAD):
+        if claimed != 1:
             return row.status if row else "missing"
         try:
             send_message(row.to_email, row.subject, row.body_text, row.body_html, row.channel or "email")
@@ -215,7 +238,7 @@ def dispatch_pending(limit: int = 100) -> int:
         rows = db.scalars(
             select(EmailOutbox)
             .where(
-                EmailOutbox.status.in_((OUTBOX_PENDING, OUTBOX_FAILED)),
+                _claimable(now),
                 EmailOutbox.attempts < EmailOutbox.max_attempts,
                 EmailOutbox.scheduled_at <= now,
             )

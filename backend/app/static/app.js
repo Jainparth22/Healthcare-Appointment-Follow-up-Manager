@@ -167,7 +167,7 @@ function apptCard(a) {
     a.prescriptions.forEach(p => {
       const rem = (p.reminders || []).length
         ? `<div class="muted" style="margin-top:4px">Reminders: ${p.reminders.slice(0,3).map(r => `${fmtDateTime(r.scheduled_at)} <span class="badge ${esc(r.status)}">${esc(r.status)}</span>`).join(", ")}${p.reminders.length>3?` <span class="muted">+${p.reminders.length-3} more</span>`:""}</div>`
-        : (p.times_per_day ? `<div class="muted">Frequency: ${esc(p.frequency || "")} (${p.times_per_day}×/day, ${p.duration_days} days)</div>` : `<div class="muted">PRN — as needed (no scheduled reminders)</div>`);
+        : (p.times_per_day ? `<div class="muted">Frequency: ${esc(p.frequency || "")} (${p.duration_days} days)</div>` : `<div class="muted">Frequency: ${esc(p.frequency || "not given")} (no reminders scheduled)</div>`);
       parts.push(`<div style="margin-top:8px"><strong>${esc(p.medication_name)}</strong> ${p.dosage ? "("+esc(p.dosage)+")" : ""}${rem}</div>`);
     });
     parts.push(`</div>`);

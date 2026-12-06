@@ -6,7 +6,7 @@
 Every setting is an environment variable (or a line in `backend/.env`). **Nothing is required to start**: the defaults run the whole
 app with zero external services. Copy `backend/.env.example` to `backend/.env` to begin.
 
-**70 settings.** The ones marked ✎ are *operational* and can also be changed live by an admin at `/admin/settings` (no restart; changes are audited). Everything else — secrets, keys, URLs, security flags — can only be changed in the environment, by design.
+**72 settings.** The ones marked ✎ are *operational* and can also be changed live by an admin at `/admin/settings` (no restart; changes are audited). Everything else — secrets, keys, URLs, security flags — can only be changed in the environment, by design.
 
 ## Application & security
 
@@ -52,6 +52,7 @@ app with zero external services. Copy `backend/.env.example` to `backend/.env` t
 | `NO_SHOW_GRACE_MINUTES` | `15` | ✎ admin UI | How long after the start time before a patient can be marked a no-show. |
 | `COMPLETE_EARLY_GRACE_MINUTES` | `60` | ✎ admin UI | How long before its start a doctor may complete a visit. |
 | `WAITLIST_MAX_ACTIVE` | `5` | ✎ admin UI | Most active waitlist entries per patient. |
+| `MAX_ACTIVE_HOLDS` | `3` | env only | Most unconfirmed slot holds one patient may have at once (not exact under simultaneous requests). |
 
 ## AI & privacy
 
@@ -116,4 +117,5 @@ app with zero external services. Copy `backend/.env.example` to `backend/.env` t
 | Setting | Default | Editable | What it does |
 |---|---|---|---|
 | `SEED_ADMIN_EMAIL` | `admin@clinic.test` | env only | Admin created by `python -m app.seed`. |
-| `SEED_ADMIN_PASSWORD` | *(none / dev value)* | env only | Its password. Production refuses to start while this is the demo value. |
+| `SEED_ADMIN_PASSWORD` | *(none / dev value)* | env only | Its password. Production seeds no accounts while this is the public demo value. |
+| `SEED_DEMO` | `false` | env only | In production, also create the demo doctor, patient and front-desk accounts (their passwords are public). |

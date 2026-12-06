@@ -25,9 +25,10 @@ from ..models import (
     Prescription,
     User,
 )
-from ..services import followups, reminders as reminder_service
+from ..services import followups
 from ..services.notifications import notify_appointment_reminder
 from ..services.notify_flow import notify_appointment_reminder_extra, notify_medication_reminder_user
+from ..services.reminders import extend_reminders
 
 APPT_REMINDER_WINDOW_HOURS = 24
 
@@ -62,6 +63,15 @@ def dispatch_medication_reminders_task(limit: int = 200) -> int:
         db.close()
 
 
+@celery_app.task(name="reminders.extend")
+def extend_medication_reminders_task() -> int:
+    db = SessionLocal()
+    try:
+        return extend_reminders(db)
+    finally:
+        db.close()
+
+
 @celery_app.task(name="reminders.appointments")
 def dispatch_appointment_reminders_task() -> int:
     db = SessionLocal()
@@ -79,24 +89,6 @@ def dispatch_appointment_reminders_task() -> int:
             notify_appointment_reminder(appt)
             notify_appointment_reminder_extra(appt)
         return len(appts)
-    finally:
-        db.close()
-
-
-@celery_app.task(name="reminders.extend")
-def extend_medication_reminders_task() -> int:
-    """Daily: materialise the next stretch of reminders for long prescriptions."""
-    db = SessionLocal()
-    try:
-        import datetime as _dt
-
-        today = _dt.date.today()
-        rows = db.scalars(select(Prescription)).all()
-        created = 0
-        for p in rows:
-            if p.start_date + _dt.timedelta(days=p.duration_days) > today:
-                created += reminder_service.generate_reminders(db, p)
-        return created
     finally:
         db.close()
 

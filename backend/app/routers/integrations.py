@@ -1,13 +1,17 @@
 """Google Calendar OAuth (JSON + redirects).
 
-``authorize`` builds a consent URL with a signed, short-lived ``state`` token
-that encodes the user id (stateless — no server-side session needed).
-``callback`` verifies it, exchanges the code, and stores encrypted credentials.
+``authorize`` builds a consent URL with a signed, short-lived ``state`` value
+and keeps a nonce and PKCE verifier in an httpOnly cookie. ``callback`` accepts
+the code only from the browser holding that cookie, then stores encrypted
+credentials.
 All endpoints degrade to a clear message when Google isn't configured.
 """
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import hmac
+import secrets
 
 import jwt
 from fastapi import APIRouter, Depends, Query, Request
@@ -27,41 +31,37 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/integrations/google", tags=["integrations"])
 
 
-def _state_token(user_id: int, code_verifier: str | None = None) -> str:
-    now = dt.datetime.now(dt.timezone.utc)
-    payload: dict = {"sub": str(user_id), "purpose": "gcal", "exp": now + dt.timedelta(minutes=10)}
-    if code_verifier:
-        payload["cv"] = code_verifier
-    return jwt.encode(
-        payload,
-        settings.SECRET_KEY,
-        algorithm=settings.JWT_ALGORITHM,
-    )
+STATE_COOKIE = "hcv_oauth"
+STATE_COOKIE_PATH = "/api/integrations/google"
 
 
-def _state_user(state: str | None) -> int | None:
-    if not state:
+def _state_key() -> str:
+    # A separate key, so a state value can never be accepted as anything else.
+    return hmac.new(settings.SECRET_KEY.encode(), b"google-oauth-state", hashlib.sha256).hexdigest()
+
+
+def _digest(nonce: str) -> str:
+    return hashlib.sha256(nonce.encode()).hexdigest()
+
+
+def _state_token(user_id: int, nonce: str) -> str:
+    """The value sent to Google. It holds no secret: only a hash of the browser's nonce."""
+    exp = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=10)
+    return jwt.encode({"sub": str(user_id), "n": _digest(nonce), "exp": exp},
+                      _state_key(), algorithm=settings.JWT_ALGORITHM)
+
+
+def _state_user(state: str | None, nonce: str) -> int | None:
+    """The user who started the flow, only if this browser holds the matching nonce."""
+    if not state or not nonce:
         return None
     try:
-        payload = jwt.decode(state, settings.SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
-    except jwt.PyJWTError:
-        return None
-    if payload.get("purpose") != "gcal":
-        return None
-    try:
+        payload = jwt.decode(state, _state_key(), algorithms=[settings.JWT_ALGORITHM])
+        if not hmac.compare_digest(str(payload["n"]), _digest(nonce)):
+            return None
         return int(payload["sub"])
-    except (KeyError, ValueError):
+    except (jwt.PyJWTError, KeyError, ValueError):
         return None
-
-
-def _state_verifier(state: str | None) -> str | None:
-    if not state:
-        return None
-    try:
-        payload = jwt.decode(state, settings.SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
-    except jwt.PyJWTError:
-        return None
-    return payload.get("cv")
 
 
 def _home_for(role: str) -> str:
@@ -81,11 +81,14 @@ def google_status(user: User = Depends(get_current_user), db: Session = Depends(
 def google_authorize(user: User = Depends(get_current_user)):
     if not gcal.is_configured():
         return {"configured": False, "detail": "Google Calendar is not configured on this server"}
-    import secrets as _secrets
-    verifier = _secrets.token_urlsafe(64)
-    state = _state_token(user.id, verifier)
-    url = gcal.authorize_url(state, verifier)
-    return RedirectResponse(url, status_code=307)
+    nonce = secrets.token_urlsafe(32)
+    verifier = secrets.token_urlsafe(64)
+    url = gcal.authorize_url(_state_token(user.id, nonce), verifier)
+    response = RedirectResponse(url, status_code=307)
+    # The nonce and PKCE verifier stay in this browser; they never go to Google.
+    response.set_cookie(STATE_COOKIE, f"{nonce}.{verifier}", max_age=600, httponly=True,
+                        secure=settings.COOKIE_SECURE, samesite="lax", path=STATE_COOKIE_PATH)
+    return response
 
 
 @router.get("/callback")
@@ -96,7 +99,8 @@ def google_callback(
     error: str | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
-    user_id = _state_user(state)
+    nonce, _, verifier = request.cookies.get(STATE_COOKIE, "").partition(".")
+    user_id = _state_user(state, nonce)
     if error:
         logger.warning("google callback error param %s (request_id logged)", error)
         return RedirectResponse("/?google=error", status_code=303)
@@ -107,13 +111,14 @@ def google_callback(
     if user is None:
         logger.warning("google callback user not found %s", user_id)
         return RedirectResponse("/?google=error", status_code=303)
-    verifier = _state_verifier(state)
     try:
         gcal.handle_callback(db, user_id, code, state, verifier)
     except Exception as exc:  # noqa: BLE001 - surface as a soft error, never a 500 page
         logger.warning("google handle_callback failed for user %s: %s", user_id, exc)
         return RedirectResponse(f"{_home_for(user.role)}?google=error", status_code=303)
-    return RedirectResponse(f"{_home_for(user.role)}?google=connected", status_code=303)
+    response = RedirectResponse(f"{_home_for(user.role)}?google=connected", status_code=303)
+    response.delete_cookie(STATE_COOKIE, path=STATE_COOKIE_PATH)
+    return response
 
 
 @router.post("/disconnect")

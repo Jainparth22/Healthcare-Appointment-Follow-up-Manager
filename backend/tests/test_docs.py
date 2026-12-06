@@ -84,8 +84,22 @@ def test_production_seed_creates_only_the_admin(monkeypatch, db):
     from app import seed
 
     monkeypatch.setattr(settings, "ENV", "production")
+    monkeypatch.setattr(settings, "SECRET_KEY", "k" * 40)  # production refuses a short or public key
+    monkeypatch.setattr(settings, "SEED_ADMIN_PASSWORD", "not-the-public-demo-password")
     seed.seed()
     assert [u.role for u in db.query(User).all()] == ["admin"]
+
+
+def test_production_seed_refuses_the_public_admin_password(monkeypatch, db):
+    from app.config import settings
+    from app.models import User
+    from app import seed
+
+    monkeypatch.setattr(settings, "ENV", "production")
+    monkeypatch.setattr(settings, "SECRET_KEY", "k" * 40)
+    monkeypatch.setattr(settings, "SEED_ADMIN_PASSWORD", "admin12345")
+    seed.seed()
+    assert db.query(User).count() == 0
 
 
 def test_dev_seed_still_creates_demo_accounts(monkeypatch, db):
@@ -114,13 +128,16 @@ def test_design_md_stays_within_the_word_limit():
     assert words <= 800, f"DESIGN.md has {words} words; the limit is 800"
 
 
-def test_readme_size_claims_are_still_true():
-    """The README quotes '<N>+-line' sizes for ARCHITECTURE.md and docs/; a claim must never go stale."""
+def test_readme_numeric_claims_are_still_true():
+    """Counts the README states about the code (settings, tables) must match the code."""
+    from app.config import Settings
+    from app.database import Base
+    import app.models  # noqa: F401  - registers the tables
+
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    arch = len((ROOT / "ARCHITECTURE.md").read_text(encoding="utf-8").splitlines())
-    docs = sum(len(f.read_text(encoding="utf-8").splitlines()) for f in (ROOT / "docs").glob("*.md"))
-    m_arch = re.search(r"([\d,]+)\+-line `ARCHITECTURE.md`", readme)
-    m_docs = re.search(r"([\d,]+)\+-line `docs/`", readme)
-    assert m_arch and m_docs, "README no longer states the document sizes - update this test with it"
-    assert arch >= int(m_arch.group(1).replace(",", "")), f"ARCHITECTURE.md has only {arch} lines"
-    assert docs >= int(m_docs.group(1).replace(",", "")), f"docs/ has only {docs} lines"
+    for pattern, actual, what in (
+        (r"All (\d+) settings", len(Settings.model_fields), "settings"),
+        (r"(\d+) (?:SQLAlchemy )?tables", len(Base.metadata.tables), "tables"),
+    ):
+        for claimed in re.findall(pattern, readme):
+            assert int(claimed) == actual, f"README says {claimed} {what}; the code has {actual}"
